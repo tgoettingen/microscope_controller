@@ -11,6 +11,7 @@ from .plot_panel import PlotPanel
 from .detector_image_panel import DetectorImagePanel
 from .detector_control_panel import DetectorControlPanel
 
+<<<<<<< HEAD
 multichannel_h5 = None
 _multichannel_h5_loaded = False
 
@@ -26,6 +27,16 @@ def _load_multichannel_h5():
         else:
             multichannel_h5 = h5_helpers
     return multichannel_h5
+=======
+try:
+    from utils import multichannel_h5
+except ImportError:
+    multichannel_h5 = None  # type: ignore
+try:
+    from utils import measurement_loader
+except ImportError:
+    measurement_loader = None  # type: ignore
+>>>>>>> 5831a8b (multiput improvement of uis)
 
 
 class LiveTab(QtWidgets.QWidget):
@@ -195,6 +206,7 @@ class LiveTab(QtWidgets.QWidget):
         # Camera panel (ImageView)
         self.camera_panel = CameraPanel()
         self.image_view = self.camera_panel.image_view
+        self._camera_has_frame = False
         # connect hover events
         try:
             self.image_view.scene.sigMouseMoved.connect(self._on_image_mouse_move)
@@ -2383,22 +2395,9 @@ class LiveTab(QtWidgets.QWidget):
     # -----------------------------
     def _infer_loaded_detector_id(self, file_path: str, h5_detector: str | None = None) -> str:
         """Infer detector id from file metadata or the StreamSaver filename pattern."""
-        try:
-            if h5_detector is not None and str(h5_detector).strip():
-                return str(h5_detector).strip()
-        except Exception:
-            pass
-
-        try:
-            stem = Path(file_path).stem
-            # StreamSaver uses: <timestamp>__<detector_id>__<mode>
-            parts = stem.split("__")
-            if len(parts) >= 3 and parts[1].strip():
-                return parts[1].strip()
-        except Exception:
-            pass
-
-        return "detector"
+        if measurement_loader is None:
+            return "detector"
+        return measurement_loader.infer_detector_id(file_path, h5_detector)
 
     def _on_load_data(self):
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
@@ -2421,10 +2420,17 @@ class LiveTab(QtWidgets.QWidget):
         # ── 1. Parse every selected file ──────────────────────────────────
         parsed: list[tuple] = []
         errors: list[str] = []
+        image_warnings: list[str] = []
         for path in paths:
             try:
                 mid, channels, file_layout = self._parse_data_file(path)
-                parsed.append((mid, channels, file_layout))
+                image_data = None
+                if Path(path).suffix.lower() in (".h5", ".hdf5"):
+                    try:
+                        image_data = multichannel_h5.load_images(path)
+                    except Exception as exc:
+                        image_warnings.append(f"{Path(path).name}: {exc}")
+                parsed.append((path, mid, channels, file_layout, image_data))
             except Exception as exc:
                 errors.append(f"{Path(path).name}: {exc}")
 
@@ -2442,11 +2448,35 @@ class LiveTab(QtWidgets.QWidget):
         import uuid as _uuid
         groups: dict[str, list[dict]] = {}
         saved_layouts: list[dict] = []        # collect all non-None saved layouts
-        for mid, channels, file_layout in parsed:
+        for _path, mid, channels, file_layout, _image_data in parsed:
             key = mid if mid else str(_uuid.uuid4())
             groups.setdefault(key, []).append(channels)
             if file_layout:
                 saved_layouts.append(file_layout)
+
+        image_sources = [
+            (Path(path).name, image_data)
+            for path, _mid, _channels, _layout, image_data in parsed
+            if image_data is not None
+        ]
+        images = None
+        image_timestamp_parts: list[np.ndarray] = []
+        all_image_timestamps_available = True
+        for source_name, image_data in image_sources:
+            frames, timestamps = image_data
+            if images is None:
+                images = frames
+            elif images.shape[1:] == frames.shape[1:]:
+                images = np.concatenate((images, frames), axis=0)
+            else:
+                image_warnings.append(
+                    f"{source_name}: camera frame size differs from the loaded stack"
+                )
+                continue
+            if timestamps is None:
+                all_image_timestamps_available = False
+            else:
+                image_timestamp_parts.append(timestamps)
 
         # ── 3. Warn when files belong to different measurements ───────────
         if len(groups) > 1:
@@ -2484,6 +2514,17 @@ class LiveTab(QtWidgets.QWidget):
 
         # ── 6. Load data (always data-driven first) ───────────────────────
         self._load_channels_into_view(merged)
+        if images is not None:
+            display_timestamps = None
+            if all_image_timestamps_available:
+                combined_timestamps = np.concatenate(image_timestamp_parts)
+                if (
+                    len(combined_timestamps) == len(images)
+                    and np.all(np.isfinite(combined_timestamps))
+                    and np.all(np.diff(combined_timestamps) > 0)
+                ):
+                    display_timestamps = combined_timestamps
+            self._show_loaded_camera_frames(images, display_timestamps)
 
         # ── 7. Apply layout ───────────────────────────────────────────────
         if keep_layout:
@@ -2498,6 +2539,8 @@ class LiveTab(QtWidgets.QWidget):
                     self._restore_display_layout(saved_layouts[0])
                 except Exception:
                     pass   # data-driven layout already in place — keep it
+            if images is not None:
+                self._apply_view_mode("camera", emit_signal=False)
 
         # ── 8. Emit view_changed so docks settle into the final state ────────
         # When the user chose to KEEP the current layout, the docks have not
@@ -2527,9 +2570,17 @@ class LiveTab(QtWidgets.QWidget):
             self._loaded_replay_channels = None
             self._loaded_replay_label = None
             self._loaded_replay_paths = []
-        self.status_message.emit(
-            f"Loaded {len(merged)} channel(s), {total_pts} points  ({label})", 8000
-        )
+        message = f"Loaded {len(merged)} channel(s), {total_pts} points  ({label})"
+        if images is not None:
+            message += f"; {len(images)} camera frame(s)"
+        if image_warnings:
+            message += f"; skipped {len(image_warnings)} incompatible camera stack(s)"
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Camera frame loading",
+                "Some camera frames were not added:\n" + "\n".join(image_warnings),
+            )
+        self.status_message.emit(message, 8000)
         return
 
         try:
@@ -3012,12 +3063,15 @@ class LiveTab(QtWidgets.QWidget):
         Supported formats:
           • multi-channel HDF5  (format attr == "multichannel_stream")
           • single-channel HDF5 (StreamSaver format, dataset 'data')
+          • camera HDF5         (dataset 'images' or legacy 'image')
           • txt / csv           (comma-separated, optional header)
           • npy                 (2-D float array)
         """
-        import h5py
-        import json as _json
+        if measurement_loader is None:
+            raise RuntimeError("Measurement data loader is unavailable")
+        return measurement_loader.load_data_file(path)
 
+<<<<<<< HEAD
         p = Path(path)
         channels: dict[str, np.ndarray] = {}
         mid: str | None = None
@@ -3136,6 +3190,36 @@ class LiveTab(QtWidgets.QWidget):
             raise ValueError("No channel data could be extracted from the file")
 
         return mid, channels, layout
+=======
+    def _show_loaded_camera_frames(
+        self, frames: np.ndarray, timestamps: np.ndarray | None = None
+    ) -> None:
+        """Show a loaded HDF5 frame stack in ImageView with its frame slider."""
+        if frames.ndim not in (3, 4):
+            raise ValueError(
+                f"Expected a grayscale or color image stack, got shape {frames.shape}"
+            )
+        stack = frames.transpose((0, 2, 1) + ((3,) if frames.ndim == 4 else ()))
+        x_axis, y_axis = (
+            (0, 1)
+            if self.image_view.getImageItem().axisOrder == "col-major"
+            else (1, 0)
+        )
+        axes = {
+            "t": 0,
+            "x": x_axis + 1,
+            "y": y_axis + 1,
+            "c": 3 if frames.ndim == 4 else None,
+        }
+        self.image_view.setImage(
+            stack,
+            axes=axes,
+            xvals=timestamps,
+            autoLevels=True,
+        )
+        self.image_view.setCurrentIndex(len(frames) - 1)
+        self._camera_has_frame = True
+>>>>>>> 5831a8b (multiput improvement of uis)
 
     def _load_channels_into_view(self, merged: dict) -> None:
         """Display merged {det_id: ndarray(N,6)} in the live tab.
@@ -3538,7 +3622,25 @@ class LiveTab(QtWidgets.QWidget):
     @QtCore.pyqtSlot(object, dict)
     def update_image(self, img, meta: dict):
         if self.view_mode == "camera":
-            self.image_view.setImage(np.asarray(img).T, autoLevels=True)
+            frame = np.asarray(img)
+            if frame.ndim >= 2:
+                frame = frame.transpose((1, 0) + tuple(range(2, frame.ndim)))
+
+            current_range = None
+            if self._camera_has_frame:
+                current_range = self.image_view.getView().viewRange()
+            self.image_view.setImage(
+                frame,
+                autoRange=not self._camera_has_frame,
+                autoLevels=True,
+            )
+            if current_range is not None:
+                self.image_view.getView().setRange(
+                    xRange=current_range[0],
+                    yRange=current_range[1],
+                    padding=0,
+                )
+            self._camera_has_frame = True
 
     # -----------------------------
     # 1D detector callback

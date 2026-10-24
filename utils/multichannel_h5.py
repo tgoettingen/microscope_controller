@@ -172,3 +172,61 @@ def load_phased(path: str | Path) -> dict[str, np.ndarray]:
                     channel_id = f"{channel_id}_{suffix}"
                 result[channel_id] = data[mask]
     return result
+
+
+def load_images(path: str | Path) -> tuple[np.ndarray, np.ndarray | None] | None:
+    """Load camera frames and optional timestamps from composite or legacy HDF5.
+
+    Returns a frame stack with leading frame dimension and the matching
+    timestamps, when present. Per-frame metadata lengths are validated when
+    metadata exists. Returns ``None`` for HDF5 files without frames.
+    """
+    with h5py.File(path, "r") as f:
+        if "images" not in f and "image" not in f:
+            return None
+
+        if "images" in f:
+            images = np.asarray(f["images"][:])
+        else:
+            images = np.asarray(f["image"][:])
+            if images.ndim in (2, 3):
+                images = images[np.newaxis, ...]
+        if images.ndim < 2:
+            raise ValueError("HDF5 'images' dataset must contain image frames")
+        if images.ndim == 2:
+            images = images[np.newaxis, ...]
+        if images.ndim not in (3, 4):
+            raise ValueError(
+                f"HDF5 'images' dataset has unsupported shape {images.shape}"
+            )
+        if len(images) == 0:
+            raise ValueError("HDF5 image dataset contains no frames")
+
+        timestamp_key = (
+            "image_timestamps"
+            if "image_timestamps" in f
+            else "timestamps" if "timestamps" in f else None
+        )
+        if timestamp_key is None:
+            timestamps = None
+        else:
+            timestamps = np.asarray(f[timestamp_key][:], dtype="float64")
+            if timestamps.ndim != 1 or len(timestamps) != len(images):
+                raise ValueError(
+                    f"HDF5 image timestamps have length {len(timestamps)} but "
+                    f"the image stack has {len(images)} frames"
+                )
+
+        metadata_key = (
+            "image_meta_json"
+            if "image_meta_json" in f
+            else "meta_json" if "meta_json" in f else None
+        )
+        if metadata_key is not None:
+            metadata = np.asarray(f[metadata_key].asstr()[:], dtype=str)
+            if metadata.ndim != 1 or len(metadata) != len(images):
+                raise ValueError(
+                    f"HDF5 image metadata has length {len(metadata)} but "
+                    f"the image stack has {len(images)} frames"
+                )
+        return images, timestamps

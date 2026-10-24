@@ -244,10 +244,12 @@ class MainWindow(QtWidgets.QMainWindow):
       self._measurement_status_label: QtWidgets.QLabel | None = None
       self.image_saver: ImageH5Saver | None = None
       self._image_saver_out_dir: Path | None = None
+      self._image_save_error_reported = False
 
       # Webcam preview (UI-only camera control)
       self._webcam = None
       self._webcam_live = False
+      self._webcam_index = 0
       self._webcam_timer: QtCore.QTimer | None = None
 
       # Stage position update timer for status bar (500ms when multiaxis not running)
@@ -1720,6 +1722,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.camctl_tab.frame_rate_changed.connect(self._on_camera_fps_changed)
             self.camctl_tab.snapshot_requested.connect(self._on_camera_snapshot)
             self.camctl_tab.live_toggled.connect(self._on_camera_live_toggled)
+            self.camctl_tab.camera_index_changed.connect(self._on_camera_index_changed)
          except Exception:
             pass
 
@@ -2053,10 +2056,14 @@ class MainWindow(QtWidgets.QMainWindow):
          return None
 
       try:
+<<<<<<< HEAD
          if isinstance(self.cam, WebcamCamera):
             cam = self.cam
          else:
             cam = WebcamCamera(index=0)
+=======
+         cam = WebcamCamera(index=self._webcam_index)
+>>>>>>> 5831a8b (multiput improvement of uis)
          cam.connect()
       except Exception as exc:
          QtWidgets.QMessageBox.warning(self, "Webcam", f"Could not start webcam.\n\nError: {exc}")
@@ -2180,6 +2187,38 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception:
          pass
 
+   def _on_camera_index_changed(self, camera_index: int) -> None:
+      """Switch the preview camera and restart live capture if it was active."""
+      camera_index = int(camera_index)
+      if camera_index == self._webcam_index:
+         return
+
+      was_live = self._webcam_live
+      self._webcam_live = False
+      self._stop_webcam_timer()
+      old_camera = self._webcam
+      self._webcam = None
+      if old_camera is not None:
+         try:
+            old_camera.disconnect()
+         except Exception:
+            logger.exception("Failed to release webcam index %s", self._webcam_index)
+
+      self._webcam_index = camera_index
+      if not was_live:
+         return
+
+      camera = self._ensure_webcam()
+      if camera is None:
+         try:
+            self.camctl_tab.set_live_checked(False)
+         except Exception:
+            pass
+         return
+      self._webcam_live = True
+      self._show_camera_view()
+      self._start_webcam_timer()
+
    def _on_camera_snapshot(self) -> None:
       cam = self._ensure_webcam()
       if cam is None:
@@ -2196,10 +2235,25 @@ class MainWindow(QtWidgets.QMainWindow):
       if self._webcam_timer is None:
          self._webcam_timer = QtCore.QTimer(self)
          self._webcam_timer.timeout.connect(self._on_webcam_timer)
+<<<<<<< HEAD
       target_fps = 10.0 if fps is None else float(fps)
       if target_fps <= 0:
          raise ValueError("Camera preview frame rate must be greater than zero.")
       self._webcam_timer.setInterval(max(1, round(1000.0 / target_fps)))
+=======
+      if fps is None:
+         try:
+            fps = float(self.camctl_tab.fps_spin.value())
+         except (AttributeError, TypeError, ValueError):
+            fps = 10.0
+      try:
+         fps_value = float(fps)
+      except (TypeError, ValueError):
+         fps_value = 10.0
+      if not np.isfinite(fps_value) or fps_value <= 0:
+         fps_value = 10.0
+      self._webcam_timer.setInterval(max(1, round(1000.0 / fps_value)))
+>>>>>>> 5831a8b (multiput improvement of uis)
       self._webcam_timer.start()
 
    def _start_stage_position_timer(self) -> None:
@@ -4525,6 +4579,7 @@ class MainWindow(QtWidgets.QMainWindow):
       self._multi_sequence_base_path = None
       self._multi_sequence_measurement_id = None
       self._multi_sequence_saver = None
+      self._image_save_error_reported = False
       if self._multi_sequence_active:
          if _SAVING_ENABLED and MultiChannelSaver is None:
             QtWidgets.QMessageBox.warning(
@@ -4567,6 +4622,7 @@ class MainWindow(QtWidgets.QMainWindow):
          self._multi_sequence_measurement_id = None
          self._close_multiaxis_sequence_saver()
 
+<<<<<<< HEAD
    def _resume_multiaxis_checkpoint(self, checkpoint_path: str | None = None):
       path = checkpoint_path
       if path is None:
@@ -4681,6 +4737,37 @@ class MainWindow(QtWidgets.QMainWindow):
          except Exception:
             logger.exception("Could not mark the failed resume as interrupted")
          self._multi_run_checkpoint = None
+=======
+   def _finish_multiaxis_phase(self, worker_failed: bool) -> None:
+      """Finalize one sequence phase and either advance or close its shared saver."""
+      if worker_failed:
+         self._multi_sequence_remaining.clear()
+      sequence_active = self._multi_sequence_active
+      sequence_continues = sequence_active and bool(self._multi_sequence_remaining)
+      if self._multi_owns_stream_savers and not sequence_continues:
+         self._close_all_stream_savers()
+      self._multi_owns_stream_savers = False
+
+      try:
+         if hasattr(self.live_tab, "set_strip_owns_plot"):
+            self.live_tab.set_strip_owns_plot(False)
+      except Exception:
+         pass
+
+      self.multi_runner = None
+      self.multi_thread = None
+      self._set_measurement_state("Finished", kind="Multi-Axis")
+      if sequence_continues:
+         self.multiaxis_sequence_advance.emit()
+         return
+
+      self._multi_sequence_active = False
+      self._multi_sequence_output_dir = None
+      self._multi_sequence_base_path = None
+      self._multi_sequence_measurement_id = None
+      if sequence_active:
+         self._close_multiaxis_sequence_saver()
+>>>>>>> 5831a8b (multiput improvement of uis)
 
    def _start_multiaxis_scan(
       self,
@@ -5547,6 +5634,7 @@ class MainWindow(QtWidgets.QMainWindow):
                # if this run actually owns the savers. A detector-less scan that
                # ran alongside the strip chart must leave the strip chart's
                # savers intact.
+<<<<<<< HEAD
                if worker_failed:
                   self._multi_sequence_remaining.clear()
                sequence_active = self._multi_sequence_active
@@ -5577,6 +5665,9 @@ class MainWindow(QtWidgets.QMainWindow):
                   self._multi_resume_output_id = None
                   if sequence_active:
                      self._close_multiaxis_sequence_saver()
+=======
+               self._finish_multiaxis_phase(worker_failed)
+>>>>>>> 5831a8b (multiput improvement of uis)
 
       self.multi_thread = threading.Thread(target=worker, daemon=True)
       self._multi_point_count = run_checkpoint.completed_points
@@ -6088,6 +6179,24 @@ class MainWindow(QtWidgets.QMainWindow):
       )
       self._save_image(img, meta)
 
+   def _report_image_save_error(self, context: str, error: Exception) -> None:
+      """Log camera-save failures and notify the user once per measurement."""
+      if self._image_save_error_reported:
+         return
+      self._image_save_error_reported = True
+      logger.error(
+         "%s: %s",
+         context,
+         error,
+         exc_info=(type(error), error, error.__traceback__),
+      )
+      try:
+         self.live_tab.status_message.emit(
+            f"Camera saving failed: {error}", 10000
+         )
+      except Exception:
+         logger.exception("Failed to show camera-saving error in status bar")
+
    def _save_image(self, img, meta: dict):
       checkpoint = getattr(self, "_multi_run_checkpoint", None)
       checkpointed_multi = (
@@ -6117,10 +6226,18 @@ class MainWindow(QtWidgets.QMainWindow):
             if checkpointed_multi:
                checkpoint.add_output_segment(sequence_saver.h5_path)
             sequence_saver.append_image(img, safe_meta)
+<<<<<<< HEAD
          except Exception:
             logger.exception("Failed to save camera frame in multi-axis sequence file")
             if checkpointed_multi:
                raise
+=======
+         except Exception as exc:
+            self._report_image_save_error(
+               "Failed to save camera frame in multi-axis sequence file",
+               exc,
+            )
+>>>>>>> 5831a8b (multiput improvement of uis)
          return
 
       out_dir = None
@@ -6158,6 +6275,7 @@ class MainWindow(QtWidgets.QMainWindow):
                base_name += f"__resume_{self._multi_resume_output_id}"
             self.image_saver = ImageH5Saver(out_dir, base_name=base_name, flush_every=1)
             self._image_saver_out_dir = out_dir
+<<<<<<< HEAD
             if checkpointed_multi:
                checkpoint.add_output_segment(self.image_saver.h5_path)
          except Exception:
@@ -6165,8 +6283,16 @@ class MainWindow(QtWidgets.QMainWindow):
                logger.exception("Could not create camera output file for the active scan")
                raise
             # If the HDF5 writer cannot be created, silently fall back to no-op.
+=======
+            self._image_save_error_reported = False
+         except Exception as exc:
+>>>>>>> 5831a8b (multiput improvement of uis)
             self.image_saver = None
             self._image_saver_out_dir = None
+            self._report_image_save_error(
+               f"Failed to create camera output in {out_dir}",
+               exc,
+            )
 
       saver = getattr(self, "image_saver", None)
       if saver is None:
@@ -6180,6 +6306,7 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception as e:
          # Avoid taking down acquisition for saving problems.
          # If frame shape changes mid-run, roll over to a new file and retry once.
+<<<<<<< HEAD
          try:
             if isinstance(e, ValueError) and "Image shape changed" in str(e):
                try:
@@ -6210,6 +6337,29 @@ class MainWindow(QtWidgets.QMainWindow):
          if checkpointed_multi:
             logger.exception("Could not save camera frame for the active scan")
             raise
+=======
+         if isinstance(e, ValueError) and "Image shape changed" in str(e):
+            try:
+               self._close_image_saver()
+               exp = None
+               if isinstance(meta, dict):
+                  exp = meta.get("experiment")
+               exp = str(exp or "camera")
+               ts = time.strftime("%Y%m%d_%H%M%S")
+               base_name = f"{ts}__camera__{exp}"
+               self.image_saver = ImageH5Saver(out_dir, base_name=base_name, flush_every=1)
+               self._image_saver_out_dir = out_dir
+               self.image_saver.append_image(img, safe_meta)
+               self._image_save_error_reported = False
+               return
+            except Exception as retry_error:
+               self._report_image_save_error(
+                  "Failed to roll over camera output after an image-size change",
+                  retry_error,
+               )
+               return
+         self._report_image_save_error("Failed to save camera frame", e)
+>>>>>>> 5831a8b (multiput improvement of uis)
 
    def _on_detector_sample(self, *args):
       """Accept either (value, meta) or (detector_id, value, meta)."""

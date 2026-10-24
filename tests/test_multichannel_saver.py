@@ -7,6 +7,8 @@ import numpy as np
 
 from utils.multichannel_saver import MultiChannelSaver
 from utils.multichannel_h5 import load_phased
+from utils.image_h5_saver import ImageH5Saver
+from utils.stream_saver import StreamSaver
 
 
 class MultiChannelSaverTests(unittest.TestCase):
@@ -65,6 +67,60 @@ class MultiChannelSaverTests(unittest.TestCase):
 
             self.assertEqual(set(channels), {"detector_a"})
             self.assertEqual(channels["detector_a"][:, 1].tolist(), [2.0])
+
+    def test_savers_choose_new_names_instead_of_overwriting(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base_path = Path(temp_dir) / "measurement"
+
+            first = MultiChannelSaver(temp_dir, base_path=base_path, flush_every=1)
+            first_path = first.h5_path
+            first.append_sample("detector_a", 1.0, 11.0)
+            first.close()
+            second = MultiChannelSaver(temp_dir, base_path=base_path, flush_every=1)
+            second.append_sample("detector_a", 2.0, 22.0)
+            second.close()
+
+            self.assertEqual(second.h5_path.name, "measurement__2.h5")
+            with h5py.File(first_path, "r") as h5_file:
+                self.assertEqual(h5_file["detectors/detector_a/data"][:, 1].tolist(), [11.0])
+
+            stream_base = Path(temp_dir) / "stream"
+            first_stream = StreamSaver(temp_dir, "detector_a", base_path=stream_base)
+            stream_path = first_stream.h5_path
+            first_stream.append_sample(1.0, 11.0)
+            first_stream.close()
+            second_stream = StreamSaver(temp_dir, "detector_a", base_path=stream_base)
+            second_stream.append_sample(2.0, 22.0)
+            second_stream.close()
+
+            self.assertEqual(second_stream.h5_path.name, "stream__2.h5")
+            self.assertEqual(second_stream.ascii_path.name, "stream__2.txt")
+            with h5py.File(stream_path, "r") as h5_file:
+                self.assertEqual(h5_file["data"][:, 1].tolist(), [11.0])
+
+            image_base = Path(temp_dir) / "camera"
+            first_image = ImageH5Saver(temp_dir, base_path=image_base)
+            image_path = first_image.h5_path
+            first_image.append_image(np.array([[11]], dtype=np.uint8))
+            first_image.close()
+            second_image = ImageH5Saver(temp_dir, base_path=image_base)
+            second_image.append_image(np.array([[22]], dtype=np.uint8))
+            second_image.close()
+
+            self.assertEqual(second_image.h5_path.name, "camera__2.h5")
+            with h5py.File(image_path, "r") as h5_file:
+                self.assertEqual(h5_file["images"][0].tolist(), [[11]])
+
+    def test_custom_name_with_period_is_preserved(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            saver = MultiChannelSaver(
+                temp_dir,
+                base_path=Path(temp_dir) / "measurement.my_experiment",
+            )
+            path = saver.h5_path
+            saver.close()
+
+            self.assertEqual(path.name, "measurement.my_experiment.h5")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import numpy as np
 import h5py
 
 from utils.multichannel_h5 import FORMAT_ATTR, COLUMNS
+from utils.unique_hdf5 import create_unique_hdf5
 
 
 class MultiChannelSaver:
@@ -52,14 +53,13 @@ class MultiChannelSaver:
                 bp = bp.with_suffix("")
             self.output_dir = bp.parent
             self.output_dir.mkdir(parents=True, exist_ok=True)
-            self.h5_path = bp.with_suffix(".h5")
         else:
             self.output_dir = Path(output_dir)
             self.output_dir.mkdir(parents=True, exist_ok=True)
             ts = time.strftime("%Y%m%d_%H%M%S")
-            self.h5_path = self.output_dir / f"{ts}__multichannel.h5"
+            bp = self.output_dir / f"{ts}__multichannel"
 
-        self._h5_file = h5py.File(self.h5_path, "w")
+        self.h5_path, self._h5_file, _ = create_unique_hdf5(bp)
         self._h5_file.attrs["format"] = FORMAT_ATTR
         self._h5_file.attrs["version"] = "1"
         if measurement_id is not None:
