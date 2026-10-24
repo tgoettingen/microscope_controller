@@ -262,6 +262,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
       # Multi-view camera capture toggle (do not read Qt widgets from worker threads)
       self._multiview_capture_enabled: bool = True
+      self._multiview_save_enabled: bool = False
 
       # Plugin system
       self._plugin_manager = None
@@ -1748,7 +1749,13 @@ class MainWindow(QtWidgets.QMainWindow):
          # Keep a thread-safe copy of the toggle state (worker threads must not read Qt widgets)
          try:
             self.multiview_tab.enabled_changed.connect(self._on_multiview_enabled_changed)
+            self.multiview_tab.save_enabled_changed.connect(
+               self._on_multiview_save_enabled_changed
+            )
             self._multiview_capture_enabled = bool(self.multiview_tab.is_enabled())
+            self._multiview_save_enabled = bool(
+               self.multiview_tab.is_save_enabled()
+            )
          except Exception:
             pass
 
@@ -2128,6 +2135,9 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception:
          self._multiview_capture_enabled = True
 
+   def _on_multiview_save_enabled_changed(self, enabled: bool) -> None:
+      self._multiview_save_enabled = bool(enabled)
+
    def _post_multiview_image(self, img: object, meta: dict) -> None:
       """Thread-safe UI update for the multi-view camera dock."""
       try:
@@ -2144,7 +2154,15 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception:
          pass
 
-   def _capture_and_post_multiview(self, state: dict, fallback_cam) -> None:
+   def _post_and_save_multiview_image(self, img: object, meta: dict) -> None:
+      """Send a multi-view capture to the preview and normal camera saver."""
+      self._post_multiview_image(img, meta)
+      if bool(getattr(self, "_multiview_save_enabled", False)):
+         self._save_image(img, meta)
+
+   def _capture_and_post_multiview(
+      self, state: dict, fallback_cam, output_dir: str | None = None
+   ) -> None:
       """Capture an image (blocking) and post it to the multi-view panel.
 
       Runs on the multi-axis worker thread. Never reads Qt widget state.
@@ -2176,8 +2194,15 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception:
          return
 
-      meta = {"experiment": "multi", "state": dict(state), "timestamp": time.time(), "source": "multiview"}
-      self._post_multiview_image(img, meta)
+      meta = {
+         "experiment": "multiview",
+         "state": dict(state),
+         "timestamp": time.time(),
+         "source": "multiview",
+      }
+      if output_dir is not None:
+         meta["output_dir"] = output_dir
+      self._post_and_save_multiview_image(img, meta)
 
    def _on_camera_fps_changed(self, fps: float) -> None:
       # If live is running, adjust the timer interval.
@@ -5458,7 +5483,9 @@ class MainWindow(QtWidgets.QMainWindow):
                # multi-view panel. This blocks the worker thread on snap(), keeping
                # motor stepping and camera exposure in lockstep.
                try:
-                  self._capture_and_post_multiview(state, cam)
+                  self._capture_and_post_multiview(
+                     state, cam, output_dir=str(out_dir)
+                  )
                except Exception:
                   pass
 
@@ -5719,6 +5746,11 @@ class MainWindow(QtWidgets.QMainWindow):
          return
       if self.multiview_thread is not None:
          return
+      output_dir = str(
+         self._resolve_output_dir(self.demo_tab.output_dir_edit.text())
+      )
+      if bool(getattr(self, "_multiview_save_enabled", False)):
+         self._close_image_saver()
 
       # Stop stage position timer when multiview scan starts - multiview will update position itself
       try:
@@ -5926,12 +5958,14 @@ class MainWindow(QtWidgets.QMainWindow):
             except Exception:
                pass
 
-         meta = {"experiment": "multiview", "state": dict(state), "timestamp": time.time()}
-         # Push to the multi-view grid
-         try:
-            self._post_multiview_image(img, dict(meta))
-         except Exception:
-            pass
+         meta = {
+            "experiment": "multiview",
+            "state": dict(state),
+            "timestamp": time.time(),
+            "source": "multiview",
+            "output_dir": output_dir,
+         }
+         self._post_and_save_multiview_image(img, meta)
          # Also show in the main Camera dock
          try:
             self._push_camera_frame_to_ui(img)
@@ -6285,6 +6319,11 @@ class MainWindow(QtWidgets.QMainWindow):
             # If the HDF5 writer cannot be created, silently fall back to no-op.
 =======
             self._image_save_error_reported = False
+            if isinstance(meta, dict) and meta.get("source") == "multiview":
+               self.live_tab.status_message.emit(
+                  f"Saving Multi View camera frames to: {self.image_saver.h5_path}",
+                  8000,
+               )
          except Exception as exc:
 >>>>>>> 5831a8b (multiput improvement of uis)
             self.image_saver = None

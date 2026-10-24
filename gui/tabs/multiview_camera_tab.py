@@ -52,6 +52,7 @@ class MultiViewCameraTab(QtWidgets.QWidget):
     """
 
     enabled_changed = QtCore.pyqtSignal(bool)
+    save_enabled_changed = QtCore.pyqtSignal(bool)
 
     def __init__(self, parent=None, n_views: int = 4):
         super().__init__(parent)
@@ -65,8 +66,11 @@ class MultiViewCameraTab(QtWidgets.QWidget):
         controls = QtWidgets.QHBoxLayout()
         self.enable_check = QtWidgets.QCheckBox("Sync capture")
         self.enable_check.setChecked(True)
+        self.save_check = QtWidgets.QCheckBox("Save frames")
+        self.save_check.setChecked(False)
         self.clear_btn = QtWidgets.QPushButton("Clear")
         controls.addWidget(self.enable_check)
+        controls.addWidget(self.save_check)
         controls.addStretch(1)
         controls.addWidget(self.clear_btn)
         layout.addLayout(controls)
@@ -92,6 +96,9 @@ class MultiViewCameraTab(QtWidgets.QWidget):
                 idx += 1
 
         self.enable_check.toggled.connect(lambda v: self.enabled_changed.emit(bool(v)))
+        self.save_check.toggled.connect(
+            lambda v: self.save_enabled_changed.emit(bool(v))
+        )
         self.clear_btn.clicked.connect(self.clear)
 
     def is_enabled(self) -> bool:
@@ -99,6 +106,12 @@ class MultiViewCameraTab(QtWidgets.QWidget):
             return bool(self.enable_check.isChecked())
         except Exception:
             return True
+
+    def is_save_enabled(self) -> bool:
+        try:
+            return bool(self.save_check.isChecked())
+        except Exception:
+            return False
 
     def clear(self) -> None:
         self._next_idx = 0
