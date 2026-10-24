@@ -7,6 +7,8 @@ import re
 import numpy as np
 import h5py
 
+from utils.unique_hdf5 import create_unique_hdf5
+
 
 class ImageH5Saver:
     """Append camera frames + per-frame metadata into a single HDF5 file.
@@ -34,24 +36,18 @@ class ImageH5Saver:
             if bp.suffix.lower() in (".h5", ".hdf5"):
                 bp = bp.with_suffix("")
             self.output_dir = bp.parent
-            try:
-                self.output_dir.mkdir(parents=True, exist_ok=True)
-            except Exception:
-                pass
-            self.base_name = bp.name
-            self.h5_path = bp.with_suffix(".h5")
         else:
             self.output_dir = Path(output_dir)
             self.output_dir.mkdir(parents=True, exist_ok=True)
 
             safe = str(base_name).strip().replace(" ", "_")
             safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", safe)
-            self.base_name = safe or "camera_frames"
-            self.h5_path = self.output_dir / f"{self.base_name}.h5"
+            bp = self.output_dir / (safe or "camera_frames")
 
         self.flush_every = int(flush_every) if int(flush_every) > 0 else 1
 
-        self._h5_file = h5py.File(self.h5_path, "w")
+        self.h5_path, self._h5_file, _ = create_unique_hdf5(bp)
+        self.base_name = self.h5_path.stem
         self._ds_images = None
         self._img_shape: tuple[int, ...] | None = None
         self._img_dtype: np.dtype | None = None

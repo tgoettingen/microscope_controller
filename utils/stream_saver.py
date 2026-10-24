@@ -6,6 +6,8 @@ import numpy as np
 import h5py
 import json
 
+from utils.unique_hdf5 import create_unique_hdf5
+
 
 class StreamSaver:
     """Streaming saver that appends samples to an HDF5 file during acquisition.
@@ -46,13 +48,6 @@ class StreamSaver:
             if bp.suffix.lower() in (".h5", ".hdf5", ".txt", ".csv"):
                 bp = bp.with_suffix("")
             self.output_dir = bp.parent
-            try:
-                self.output_dir.mkdir(parents=True, exist_ok=True)
-            except Exception:
-                pass
-            self.base_name = bp.name
-            self.ascii_path = bp.with_suffix(".txt")
-            self.h5_path = bp.with_suffix(".h5")
         else:
             self.output_dir = Path(output_dir)
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -61,13 +56,16 @@ class StreamSaver:
             # Windows-safe detector id for filenames
             safe_id = str(detector_id).strip().replace(" ", "_")
             safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", safe_id)
-            self.base_name = f"{ts}__{safe_id}__{mode}"
-            self.ascii_path = self.output_dir / f"{self.base_name}.txt"
-            self.h5_path = self.output_dir / f"{self.base_name}.h5"
+            bp = self.output_dir / f"{ts}__{safe_id}__{mode}"
 
         # Open HDF5 file and create a resizable dataset.
         # Columns: timestamp, value, x, y, z, temperature
-        self._h5_file = h5py.File(self.h5_path, "w")
+        self.h5_path, self._h5_file, companion_files = create_unique_hdf5(
+            bp,
+            companion_suffixes=(".txt",),
+        )
+        self.base_name = self.h5_path.stem
+        self.ascii_path = self.h5_path.with_suffix(".txt")
         if measurement_id is not None:
             self._h5_file.attrs["measurement_id"] = str(measurement_id)
         if layout_json is not None:
@@ -99,9 +97,8 @@ class StreamSaver:
         except Exception:
             self._h5_events = None
 
-        self._ascii_file = open(self.ascii_path, "a", buffering=1)
-        if self.ascii_path.stat().st_size == 0:
-            self._ascii_file.write("timestamp,value,x,y,z,temperature,meta\n")
+        self._ascii_file = companion_files[".txt"]
+        self._ascii_file.write("timestamp,value,x,y,z,temperature,meta\n")
 
         self._buffer = []
         self._lock = threading.Lock()

@@ -287,16 +287,20 @@ class StageCalibrationTab(QtWidgets.QWidget):
                 # Get physical distance
                 phys_x = self.phys_x_spin.value()
                 phys_y = self.phys_y_spin.value()
+                # get_position() returns coordinates divided by the configured
+                # scale, so convert the measured ratio back to hardware units.
+                x_scale_factor = float(getattr(self.stage, "x_scale", 1.0))
+                y_scale_factor = float(getattr(self.stage, "y_scale", 1.0))
                 
                 # Calculate scale (steps per mm)
                 if phys_x > 0:
-                    scale_x = delta_x / phys_x
+                    scale_x = delta_x / phys_x * x_scale_factor
                     self.scale_x_label.setText(f"{scale_x:.2f} steps/mm")
                 else:
                     self.scale_x_label.setText("N/A")
                     
                 if phys_y > 0:
-                    scale_y = delta_y / phys_y
+                    scale_y = delta_y / phys_y * y_scale_factor
                     self.scale_y_label.setText(f"{scale_y:.2f} steps/mm")
                 else:
                     self.scale_y_label.setText("N/A")

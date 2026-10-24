@@ -8,6 +8,7 @@ class CameraControlTab(QtWidgets.QWidget):
 
     exposure_changed = QtCore.pyqtSignal(float)
     frame_rate_changed = QtCore.pyqtSignal(float)
+    camera_index_changed = QtCore.pyqtSignal(int)
     snapshot_requested = QtCore.pyqtSignal()
     live_toggled = QtCore.pyqtSignal(bool)
 
@@ -32,6 +33,15 @@ class CameraControlTab(QtWidgets.QWidget):
         self.fps_spin.setSuffix(" fps")
         self.fps_spin.setValue(10.0)
 
+        self.camera_combo = QtWidgets.QComboBox()
+        self.camera_combo.setToolTip(
+            "Select the system camera by OpenCV device index. "
+            "Camera names are not available through the current backend."
+        )
+        for index in range(10):
+            self.camera_combo.addItem(f"Camera {index}", index)
+
+        form.addRow("Camera", self.camera_combo)
         form.addRow("Exposure", self.exposure_spin)
         form.addRow("Frame rate", self.fps_spin)
         layout.addLayout(form)
@@ -47,8 +57,19 @@ class CameraControlTab(QtWidgets.QWidget):
 
         self.exposure_spin.valueChanged.connect(lambda v: self.exposure_changed.emit(float(v)))
         self.fps_spin.valueChanged.connect(lambda v: self.frame_rate_changed.emit(float(v)))
+        self.camera_combo.currentIndexChanged.connect(self._on_camera_changed)
         self.snapshot_btn.clicked.connect(self.snapshot_requested.emit)
         self.live_btn.toggled.connect(self._on_live_toggled)
+
+    def _on_camera_changed(self, combo_index: int) -> None:
+        camera_index = self.camera_combo.itemData(combo_index)
+        if camera_index is not None:
+            self.camera_index_changed.emit(int(camera_index))
+
+    def set_camera_index(self, camera_index: int) -> None:
+        combo_index = self.camera_combo.findData(int(camera_index))
+        if combo_index >= 0:
+            self.camera_combo.setCurrentIndex(combo_index)
 
     def _on_live_toggled(self, checked: bool) -> None:
         self.live_btn.setText("Stop" if checked else "Live")
