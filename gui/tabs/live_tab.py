@@ -11,32 +11,30 @@ from .plot_panel import PlotPanel
 from .detector_image_panel import DetectorImagePanel
 from .detector_control_panel import DetectorControlPanel
 
-<<<<<<< HEAD
 multichannel_h5 = None
-_multichannel_h5_loaded = False
+measurement_loader = None
 
 
 def _load_multichannel_h5():
-    global multichannel_h5, _multichannel_h5_loaded
-    if not _multichannel_h5_loaded:
-        _multichannel_h5_loaded = True
+    global multichannel_h5
+    if multichannel_h5 is None:
         try:
             from utils import multichannel_h5 as h5_helpers
         except ImportError:
-            multichannel_h5 = None
-        else:
-            multichannel_h5 = h5_helpers
+            return None
+        multichannel_h5 = h5_helpers
     return multichannel_h5
-=======
-try:
-    from utils import multichannel_h5
-except ImportError:
-    multichannel_h5 = None  # type: ignore
-try:
-    from utils import measurement_loader
-except ImportError:
-    measurement_loader = None  # type: ignore
->>>>>>> 5831a8b (multiput improvement of uis)
+
+
+def _load_measurement_loader():
+    global measurement_loader
+    if measurement_loader is None:
+        try:
+            from utils import measurement_loader as loader
+        except ImportError:
+            return None
+        measurement_loader = loader
+    return measurement_loader
 
 
 class LiveTab(QtWidgets.QWidget):
@@ -2395,9 +2393,10 @@ class LiveTab(QtWidgets.QWidget):
     # -----------------------------
     def _infer_loaded_detector_id(self, file_path: str, h5_detector: str | None = None) -> str:
         """Infer detector id from file metadata or the StreamSaver filename pattern."""
-        if measurement_loader is None:
+        loader = _load_measurement_loader()
+        if loader is None:
             return "detector"
-        return measurement_loader.infer_detector_id(file_path, h5_detector)
+        return loader.infer_detector_id(file_path, h5_detector)
 
     def _on_load_data(self):
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
@@ -2427,7 +2426,9 @@ class LiveTab(QtWidgets.QWidget):
                 image_data = None
                 if Path(path).suffix.lower() in (".h5", ".hdf5"):
                     try:
-                        image_data = multichannel_h5.load_images(path)
+                        h5_helpers = _load_multichannel_h5()
+                        if h5_helpers is not None:
+                            image_data = h5_helpers.load_images(path)
                     except Exception as exc:
                         image_warnings.append(f"{Path(path).name}: {exc}")
                 parsed.append((path, mid, channels, file_layout, image_data))
@@ -3067,130 +3068,11 @@ class LiveTab(QtWidgets.QWidget):
           • txt / csv           (comma-separated, optional header)
           • npy                 (2-D float array)
         """
-        if measurement_loader is None:
+        loader = _load_measurement_loader()
+        if loader is None:
             raise RuntimeError("Measurement data loader is unavailable")
-        return measurement_loader.load_data_file(path)
+        return loader.load_data_file(path)
 
-<<<<<<< HEAD
-        p = Path(path)
-        channels: dict[str, np.ndarray] = {}
-        mid: str | None = None
-        layout: dict | None = None
-
-        if p.suffix.lower() in (".h5", ".hdf5"):
-            with h5py.File(path, "r") as f:
-                raw_mid = f.attrs.get("measurement_id", None)
-                mid = str(raw_mid) if raw_mid is not None else None
-
-                # Read saved display layout (JSON string)
-                raw_layout = f.attrs.get("display_layout", None)
-                if raw_layout is not None:
-                    try:
-                        layout = _json.loads(str(raw_layout))
-                    except Exception:
-                        layout = None
-
-                if str(f.attrs.get("format", "")) == "multichannel_stream":
-                    # Keep sequence phases separate because each may use
-                    # different scan axes and cannot be plotted as one grid.
-                    h5_helpers = _load_multichannel_h5()
-                    if h5_helpers is not None:
-                        channels = h5_helpers.load_phased(path)
-                    else:
-                        dets_grp = f.get("detectors")
-                        if dets_grp:
-                            for det_id in dets_grp:
-                                ds = dets_grp[det_id].get("data")
-                                if ds is not None:
-                                    channels[det_id] = np.asarray(ds[:], dtype=float)
-                elif "data" in f:
-                    # single-channel StreamSaver format
-                    arr = np.asarray(f["data"][:], dtype=float)
-                    if arr.ndim == 1:
-                        arr = arr.reshape(1, -1)
-                    raw_det = f["data"].attrs.get("detector", None)
-                    det_id = (
-                        str(raw_det)
-                        if raw_det is not None
-                        else self._infer_loaded_detector_id(path, None)
-                    )
-                    channels[det_id] = arr
-                else:
-                    raise KeyError("No 'data' dataset or 'detectors' group found")
-
-        elif p.suffix.lower() in (".txt", ".csv"):
-            def _f(s: str) -> float:
-                s = (s or "").strip()
-                if not s:
-                    return float("nan")
-                try:
-                    return float(s)
-                except Exception:
-                    return float("nan")
-
-            t_list: list[float] = []
-            v_list: list[float] = []
-            x_list: list[float] = []
-            y_list: list[float] = []
-            z_list: list[float] = []
-            temp_list: list[float] = []
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                header = fh.readline()
-                if header and "timestamp" not in header.lower():
-                    fh.seek(0)
-                for ln in fh:
-                    ln = ln.strip()
-                    if not ln or ln.startswith("#"):
-                        continue
-                    # Keep optional meta payload grouped in the final field.
-                    # Format can be: timestamp,value,x,y,z,temperature,meta
-                    parts = ln.split(",", 6)
-                    if len(parts) < 2:
-                        continue
-                    t_list.append(_f(parts[0]))
-                    v_list.append(_f(parts[1]))
-                    x_list.append(_f(parts[2]) if len(parts) > 2 else float("nan"))
-                    y_list.append(_f(parts[3]) if len(parts) > 3 else float("nan"))
-                    z_list.append(_f(parts[4]) if len(parts) > 4 else float("nan"))
-                    temp_list.append(_f(parts[5]) if len(parts) > 5 else float("nan"))
-            if not t_list:
-                raise ValueError("No numeric rows found")
-            arr = np.column_stack([
-                np.asarray(t_list, float),
-                np.asarray(v_list, float),
-                np.asarray(x_list, float),
-                np.asarray(y_list, float),
-                np.asarray(z_list, float),
-                np.asarray(temp_list, float),
-            ])
-            # infer det_id from filename pattern  YYYYMMDD__<id>__stream
-            name_parts = p.stem.split("__")
-            det_id = name_parts[1] if len(name_parts) >= 2 else p.stem
-            channels[det_id] = arr
-
-        elif p.suffix.lower() == ".npy":
-            arr = np.load(path)
-            if arr.ndim == 1:
-                arr = arr.reshape(1, -1)
-            channels[p.stem] = arr
-
-        else:
-            raise ValueError(f"Unsupported file format: {p.suffix!r}")
-
-        # Normalise every array to exactly (N, 6)
-        for k, a in list(channels.items()):
-            if a.ndim == 1:
-                a = a.reshape(1, -1)
-            if a.shape[1] < 6:
-                pad = np.full((a.shape[0], 6 - a.shape[1]), float("nan"))
-                a = np.hstack([a, pad])
-            channels[k] = a
-
-        if not channels:
-            raise ValueError("No channel data could be extracted from the file")
-
-        return mid, channels, layout
-=======
     def _show_loaded_camera_frames(
         self, frames: np.ndarray, timestamps: np.ndarray | None = None
     ) -> None:
@@ -3219,7 +3101,6 @@ class LiveTab(QtWidgets.QWidget):
         )
         self.image_view.setCurrentIndex(len(frames) - 1)
         self._camera_has_frame = True
->>>>>>> 5831a8b (multiput improvement of uis)
 
     def _load_channels_into_view(self, merged: dict) -> None:
         """Display merged {det_id: ndarray(N,6)} in the live tab.

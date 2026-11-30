@@ -2,6 +2,8 @@ import sys
 import time
 import threading
 import json
+import os
+import tempfile
 from copy import deepcopy
 import base64
 from pathlib import Path
@@ -108,6 +110,22 @@ logger = logging.getLogger(__name__)
 StreamSaver = None
 MultiChannelSaver = None
 ImageH5Saver = None
+_hdf5_plugin_directory: tempfile.TemporaryDirectory | None = None
+
+
+def _configure_hdf5_plugin_path() -> None:
+   """Avoid slow default HDF5 plugin discovery unless explicitly configured."""
+   global _hdf5_plugin_directory
+   if os.environ.get("HDF5_PLUGIN_PATH", "").strip():
+      return
+   if _hdf5_plugin_directory is None:
+      _hdf5_plugin_directory = tempfile.TemporaryDirectory(
+         prefix="microscope_controller_hdf5_plugins_"
+      )
+      os.environ["HDF5_PLUGIN_PATH"] = _hdf5_plugin_directory.name
+      logger.info(
+         "HDF5_PLUGIN_PATH is unset; limiting filter discovery to the bundled filters"
+      )
 
 
 def _load_saver_classes() -> None:
@@ -116,6 +134,7 @@ def _load_saver_classes() -> None:
    if StreamSaver is not None and ImageH5Saver is not None:
       return
 
+   _configure_hdf5_plugin_path()
    try:
       from utils.stream_saver import StreamSaver as stream_saver
       from utils.image_h5_saver import ImageH5Saver as image_h5_saver
@@ -166,6 +185,7 @@ class MainWindow(QtWidgets.QMainWindow):
    measurement_state_changed = QtCore.pyqtSignal(object)
    run_checkpoint_state_changed = QtCore.pyqtSignal(object)
    hardware_config_build_completed = QtCore.pyqtSignal(str, object, object)
+   acquisition_savers_loaded = QtCore.pyqtSignal(object)
 
    def __init__(self, config_path: str = "config/default_devices.json"):
       super().__init__()
@@ -189,6 +209,10 @@ class MainWindow(QtWidgets.QMainWindow):
       self._selected_detectors_for_display: set[str] | None = None
       self._emergency_stop_latched = False
       self._hardware_build_thread: threading.Thread | None = None
+      self._saver_load_thread: threading.Thread | None = None
+      self._saver_classes_loading = False
+      self._saver_load_error: Exception | None = None
+      self._pending_saver_start: tuple[str, tuple] | None = None
 
       self.orch_thread: threading.Thread | None = None
       self.orch: Orchestrator | None = None
@@ -328,6 +352,7 @@ class MainWindow(QtWidgets.QMainWindow):
       self._original_layout_state: object | None = None
       self._original_layout_geometry: object | None = None
       self._build_ui()
+      self.acquisition_savers_loaded.connect(self._on_acquisition_savers_loaded)
       self.hardware_config_build_completed.connect(
          self._on_hardware_config_build_completed
       )
@@ -2256,7 +2281,12 @@ class MainWindow(QtWidgets.QMainWindow):
       if self._webcam_timer is None:
          self._webcam_timer = QtCore.QTimer(self)
          self._webcam_timer.timeout.connect(self._on_webcam_timer)
-      target_fps = 10.0 if fps is None else float(fps)
+      if fps is None:
+         try:
+            fps = float(self.camctl_tab.fps_spin.value())
+         except (AttributeError, TypeError, ValueError):
+            fps = 10.0
+      target_fps = float(fps)
       if target_fps <= 0:
          raise ValueError("Camera preview frame rate must be greater than zero.")
       self._webcam_timer.setInterval(max(1, round(1000.0 / target_fps)))
@@ -4090,22 +4120,116 @@ class MainWindow(QtWidgets.QMainWindow):
             metadata={"output_dir": cfg["output_dir"]},
       )
 
+   def _ensure_acquisition_savers(self, start_kind: str, *args) -> bool:
+      if not _SAVING_ENABLED or (
+         StreamSaver is not None and ImageH5Saver is not None
+      ):
+         return True
+      if self._saver_load_error is not None:
+         QtWidgets.QMessageBox.critical(
+            self,
+            "Acquisition Saving Unavailable",
+            f"The acquisition was not started because saving support could not load.\n\n"
+            f"{self._saver_load_error}",
+         )
+         return False
+
+      if self._pending_saver_start is None:
+         self._pending_saver_start = (start_kind, args)
+      if not self._saver_classes_loading:
+         self._saver_classes_loading = True
+         self._saver_load_thread = threading.Thread(
+            target=self._load_acquisition_savers,
+            name="acquisition-saver-loader",
+            daemon=True,
+         )
+         self._saver_load_thread.start()
+      self.statusBar().showMessage(
+         "Preparing acquisition saving support; the run will start when ready.",
+         0,
+      )
+      return False
+
+   def _load_acquisition_savers(self) -> None:
+      try:
+         _load_saver_classes()
+      except Exception as exc:
+         self.acquisition_savers_loaded.emit(exc)
+      else:
+         self.acquisition_savers_loaded.emit(None)
+
+   @QtCore.pyqtSlot(object)
+   def _on_acquisition_savers_loaded(self, error: object) -> None:
+      self._saver_classes_loading = False
+      self._saver_load_thread = None
+      pending = self._pending_saver_start
+      self._pending_saver_start = None
+
+      if error is not None:
+         self._saver_load_error = error if isinstance(error, Exception) else RuntimeError(str(error))
+         if isinstance(error, Exception):
+            logger.error(
+               "Could not load acquisition saving support",
+               exc_info=(type(error), error, error.__traceback__),
+            )
+         if pending is not None and pending[0] == "multiaxis":
+            args = pending[1]
+            resume_checkpoint = args[2] if len(args) > 2 else None
+            if resume_checkpoint is not None:
+               try:
+                  resume_checkpoint.mark_interrupted()
+                  self.run_checkpoint_state_changed.emit(
+                     {
+                        "status": "interrupted",
+                        "path": str(resume_checkpoint.path),
+                        "completed_points": resume_checkpoint.completed_points,
+                        "phase": resume_checkpoint.phase,
+                     }
+                  )
+               except Exception:
+                  logger.exception("Could not mark the failed resume as interrupted")
+               self._multi_run_checkpoint = None
+            elif self._multi_sequence_active:
+               self._multi_sequence_remaining.clear()
+               self._multi_sequence_active = False
+               self._multi_sequence_output_dir = None
+               self._multi_sequence_base_path = None
+               self._multi_sequence_measurement_id = None
+               self._close_multiaxis_sequence_saver()
+         self.statusBar().showMessage(
+            f"Acquisition saving support could not load: {self._saver_load_error}",
+            10000,
+         )
+         QtWidgets.QMessageBox.critical(
+            self,
+            "Acquisition Saving Unavailable",
+            f"The acquisition was not started because saving support could not load.\n\n"
+            f"{self._saver_load_error}",
+         )
+         return
+
+      self._saver_load_error = None
+      if pending is None:
+         self.statusBar().showMessage("Acquisition saving support is ready.", 5000)
+         return
+
+      self.statusBar().showMessage("Saving support is ready; starting the run.", 5000)
+      start_kind, args = pending
+      if start_kind == "strip_chart":
+         QtCore.QTimer.singleShot(0, lambda: self._start_experiment(*args))
+      elif start_kind == "multiaxis":
+         QtCore.QTimer.singleShot(0, lambda: self._start_multiaxis_scan(*args))
+      elif start_kind == "multiaxis_ui":
+         QtCore.QTimer.singleShot(0, self._start_multiaxis)
+
    def _start_experiment(self, cfg: dict):
       if self._emergency_stop_latched:
             self.statusBar().showMessage("Reset the Emergency Stop before starting a run.", 5000)
             return
       if self.orch_thread is not None:
             return
-      if _SAVING_ENABLED:
-         try:
-            _load_saver_classes()
-         except RuntimeError as exc:
-            QtWidgets.QMessageBox.critical(
-               self,
-               "Acquisition Saving Unavailable",
-               f"The Strip Chart was not started because saving support could not load.\n\n{exc}",
-            )
-            return
+      if _SAVING_ENABLED and not self._ensure_acquisition_savers("strip_chart", cfg):
+         return
 
       # Refuse to start if a running multi-axis scan is already using any of
       # the detectors the strip chart would poll.
@@ -4552,6 +4676,8 @@ class MainWindow(QtWidgets.QMainWindow):
          return
       if self.multi_thread is not None:
          return
+      if _SAVING_ENABLED and not self._ensure_acquisition_savers("multiaxis_ui"):
+         return
 
       main_scan = {
          "demo": {
@@ -4766,15 +4892,10 @@ class MainWindow(QtWidgets.QMainWindow):
          )
          return False
       if _SAVING_ENABLED:
-         try:
-            _load_saver_classes()
-         except RuntimeError as exc:
-            QtWidgets.QMessageBox.critical(
-               self,
-               "Acquisition Saving Unavailable",
-               f"The Multi-Axis scan was not started because saving support could not load.\n\n{exc}",
-            )
-            return False
+         if not self._ensure_acquisition_savers(
+            "multiaxis", scan_data, phase, resume_checkpoint
+         ):
+            return self._saver_classes_loading
 
       # Stop stage position timer when multiaxis starts - multiaxis will update position itself
       try:
@@ -6242,13 +6363,14 @@ class MainWindow(QtWidgets.QMainWindow):
             exp = str(exp or "camera")
             ts = time.strftime("%Y%m%d_%H%M%S")
             base_name = f"{ts}__camera__{exp}"
-            if self._multi_resume_output_id is not None:
-               base_name += f"__resume_{self._multi_resume_output_id}"
+            resume_output_id = getattr(self, "_multi_resume_output_id", None)
+            if resume_output_id is not None:
+               base_name += f"__resume_{resume_output_id}"
             self.image_saver = ImageH5Saver(out_dir, base_name=base_name, flush_every=1)
             self._image_saver_out_dir = out_dir
             if checkpointed_multi:
                checkpoint.add_output_segment(self.image_saver.h5_path)
-         except Exception:
+         except Exception as exc:
             if checkpointed_multi:
                logger.exception("Could not create camera output file for the active scan")
                raise

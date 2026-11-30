@@ -67,12 +67,6 @@ class CameraControlTab(QtWidgets.QWidget):
         self.snapshot_btn.clicked.connect(self.snapshot_requested.emit)
         self.live_btn.toggled.connect(self._on_live_toggled)
 
-<<<<<<< HEAD
-    def set_exposure_status(self, success: bool | None, message: str) -> None:
-        self.exposure_status_label.setText(message)
-        color = "#18753c" if success is True else "#b00020" if success is False else "#666"
-        self.exposure_status_label.setStyleSheet(f"color: {color};")
-=======
     def _on_camera_changed(self, combo_index: int) -> None:
         camera_index = self.camera_combo.itemData(combo_index)
         if camera_index is not None:
@@ -82,7 +76,11 @@ class CameraControlTab(QtWidgets.QWidget):
         combo_index = self.camera_combo.findData(int(camera_index))
         if combo_index >= 0:
             self.camera_combo.setCurrentIndex(combo_index)
->>>>>>> 5831a8b (multiput improvement of uis)
+
+    def set_exposure_status(self, success: bool | None, message: str) -> None:
+        self.exposure_status_label.setText(message)
+        color = "#18753c" if success is True else "#b00020" if success is False else "#666"
+        self.exposure_status_label.setStyleSheet(f"color: {color};")
 
     def _on_live_toggled(self, checked: bool) -> None:
         self.live_btn.setText("Stop" if checked else "Live")
