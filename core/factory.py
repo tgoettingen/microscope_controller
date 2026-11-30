@@ -32,6 +32,7 @@
 import json
 import os
 import logging
+from core.config_validation import validate_device_config
 from devices.multimeter import Multimeter
 from devices.standa_stage import StandaStageXY
 from devices.simulated import SimulatedCamera, SimulatedDetector, SimulatedFilterWheel, SimulatedLight, SimulatedFocus, SimulatedStageXY
@@ -149,6 +150,7 @@ def load_config(path="config/default_devices.json"):
             "filter_wheel": {"type": "simulated"},
             "detector": {"type": "simulated", "scale": 1.0, "offset": 0.0}
         }
+        validate_device_config(default_config)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w') as f:
             json.dump(default_config, f, indent=2)
@@ -156,13 +158,12 @@ def load_config(path="config/default_devices.json"):
     with open(path) as f:
         cfg = json.load(f)
 
-    # Backfill missing scaling keys and persist the normalized config.
-    try:
-        cfg, changed = _ensure_scaling_blocks(cfg)
-        if changed:
-            save_config(cfg, path)
-    except Exception:
-        pass
+    # Normalize legacy files, then reject invalid values before device setup.
+    validate_device_config(cfg)
+    cfg, changed = _ensure_scaling_blocks(cfg)
+    validate_device_config(cfg)
+    if changed:
+        save_config(cfg, path)
 
     return cfg
 

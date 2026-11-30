@@ -56,6 +56,10 @@ from core.device_session import DeviceSession
 from core.orchestrator import Orchestrator
 from core.safety import send_emergency_commands
 from core.run_checkpoint import RunCheckpoint
+from core.config_validation import (
+   ConfigurationValidationError,
+   validate_multiaxis_scan_data,
+)
 from core.experiment import (
    ExperimentDefinition, Position, ChannelConfig,
    TimeLapseConfig, ZStackConfig,
@@ -4476,6 +4480,16 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
       if resume_checkpoint is None:
          self._multi_resume_output_id = None
+
+      try:
+         validate_multiaxis_scan_data(scan_data)
+      except ConfigurationValidationError as exc:
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Invalid Multi-Axis Configuration",
+            str(exc),
+         )
+         return False
 
       # Stop stage position timer when multiaxis starts - multiaxis will update position itself
       try:
