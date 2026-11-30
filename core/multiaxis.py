@@ -404,6 +404,9 @@ class ExcitationAxis(Axis):
         excitation: 'ExcitationSource',
         states: List[bool] | None = None,
         wait_s: float = 0.0,
+        pwm_duties: List[int] | None = None,
+        pwm_frequency_hz: int = 1000,
+        channel: int | None = None,
     ):
         """Initialize excitation axis.
         
@@ -411,10 +414,25 @@ class ExcitationAxis(Axis):
             excitation: ExcitationSource device instance
             states: List of boolean states (True=ON, False=OFF) to cycle through
             wait_s: Wait time after state change
+            pwm_duties: Optional sequence of PWM duty percentages
+            pwm_frequency_hz: PWM frequency used for pwm_duties
+            channel: Excitation output channel to use
         """
         self.excitation = excitation
         self.states = list(states) if states else [True, False]  # Default: ON/OFF cycle
         self.wait_s = float(wait_s)
+        self.pwm_duties = [int(duty) for duty in (pwm_duties or [])]
+        self.pwm_frequency_hz = int(pwm_frequency_hz)
+        self.channel = None if channel is None else int(channel)
+        if self.channel is not None and not 0 <= self.channel <= 7:
+            raise ValueError("Excitation channel must be between 0 and 7")
+        if self.pwm_duties and not callable(getattr(excitation, "set_pwm", None)):
+            raise ValueError("Selected excitation device does not support PWM")
+        if self.pwm_duties:
+            if not 1 <= self.pwm_frequency_hz <= 5000:
+                raise ValueError("PWM frequency must be between 1 and 5000 Hz")
+            if any(not 0 <= duty <= 100 for duty in self.pwm_duties):
+                raise ValueError("PWM duties must be between 0 and 100 percent")
         self._current_state_index = 0
     
     def name(self) -> str:
@@ -422,6 +440,12 @@ class ExcitationAxis(Axis):
     
     def prepare(self) -> None:
         """Prepare excitation source - ensure it's in initial state."""
+        if self.channel is not None:
+            self.excitation.set_channel(self.channel)
+        if self.pwm_duties:
+            self.excitation.set_pwm(self.pwm_frequency_hz, self.pwm_duties[0])
+            self._current_state_index = 0
+            return
         if self.states:
             initial_state = self.states[0]
             if initial_state:
@@ -432,12 +456,18 @@ class ExcitationAxis(Axis):
     
     def positions(self):
         """Yield excitation states (True=ON, False=OFF)."""
+        if self.pwm_duties:
+            for duty in self.pwm_duties:
+                yield {"frequency_hz": self.pwm_frequency_hz, "duty_percent": duty}
+            return
         for state in self.states:
             yield state
     
-    def apply(self, pos: bool) -> None:
+    def apply(self, pos: bool | dict[str, int]) -> None:
         """Apply excitation state (turn on/off)."""
-        if pos:
+        if isinstance(pos, dict):
+            self.excitation.set_pwm(pos["frequency_hz"], pos["duty_percent"])
+        elif pos:
             self.excitation.on()
         else:
             self.excitation.off()
@@ -445,8 +475,14 @@ class ExcitationAxis(Axis):
         if self.wait_s > 0:
             time.sleep(self.wait_s)
     
-    def state_updates(self, pos: bool) -> Dict[str, Any]:
+    def state_updates(self, pos: bool | dict[str, int]) -> Dict[str, Any]:
         """Return state updates for logging and display."""
+        if isinstance(pos, dict):
+            return {
+                "excitation_on": pos["duty_percent"] > 0,
+                "excitation_pwm_frequency_hz": pos["frequency_hz"],
+                "excitation_pwm_duty_percent": pos["duty_percent"],
+            }
         return {"excitation_on": pos}
 
 

@@ -4437,7 +4437,16 @@ class MainWindow(QtWidgets.QMainWindow):
                   logger.warning("No excitation device available for Excitation axis")
                   continue
                
-               axes.append(ExcitationAxis(excitation_device, p.get("states", [True, False]), p.get("wait", 0.0)))
+               axes.append(
+                  ExcitationAxis(
+                     excitation_device,
+                     p.get("states", [True, False]),
+                     p.get("wait", 0.0),
+                     pwm_duties=p.get("pwm_duties"),
+                     pwm_frequency_hz=p.get("pwm_frequency_hz", 1000),
+                     channel=p.get("channel"),
+                  )
+               )
             elif t == "Round":
                axes.append(RoundAxis(p["n_rounds"]))
 
@@ -5113,7 +5122,16 @@ class MainWindow(QtWidgets.QMainWindow):
                logger.warning("No excitation device available for Excitation axis")
                continue
             
-            axes.append(ExcitationAxis(excitation_device, p.get("states", [True, False]), p.get("wait", 0.0)))
+            axes.append(
+               ExcitationAxis(
+                  excitation_device,
+                  p.get("states", [True, False]),
+                  p.get("wait", 0.0),
+                  pwm_duties=p.get("pwm_duties"),
+                  pwm_frequency_hz=p.get("pwm_frequency_hz", 1000),
+                  channel=p.get("channel"),
+               )
+            )
          elif t == "Round":
             axes.append(RoundAxis(p["n_rounds"]))
 

@@ -62,6 +62,31 @@ class ExcitationControlTab(QtWidgets.QWidget):
         button_layout.addWidget(self.all_off_btn)
         button_layout.addStretch()
         layout.addLayout(button_layout)
+
+        pwm_layout = QtWidgets.QHBoxLayout()
+        pwm_layout.setSpacing(4)
+        pwm_layout.addWidget(QtWidgets.QLabel("PWM freq (Hz):"))
+        self.pwm_frequency_spin = QtWidgets.QSpinBox()
+        self.pwm_frequency_spin.setRange(1, 5000)
+        self.pwm_frequency_spin.setValue(1000)
+        self.pwm_frequency_spin.setMaximumWidth(85)
+        pwm_layout.addWidget(self.pwm_frequency_spin)
+        pwm_layout.addWidget(QtWidgets.QLabel("Duty:"))
+        self.pwm_duty_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.pwm_duty_slider.setRange(0, 100)
+        self.pwm_duty_slider.setValue(50)
+        self.pwm_duty_slider.setToolTip("PWM duty cycle; lower percentages reduce average output power")
+        pwm_layout.addWidget(self.pwm_duty_slider, 1)
+        self.pwm_duty_spin = QtWidgets.QSpinBox()
+        self.pwm_duty_spin.setRange(0, 100)
+        self.pwm_duty_spin.setSuffix("%")
+        self.pwm_duty_spin.setValue(50)
+        self.pwm_duty_spin.setMaximumWidth(70)
+        pwm_layout.addWidget(self.pwm_duty_spin)
+        self.pwm_btn = QtWidgets.QPushButton("Apply PWM")
+        self.pwm_btn.setToolTip("Apply PWM to the selected device channel")
+        pwm_layout.addWidget(self.pwm_btn)
+        layout.addLayout(pwm_layout)
         
         # Compact status display (single line)
         status_layout = QtWidgets.QHBoxLayout()
@@ -92,6 +117,9 @@ class ExcitationControlTab(QtWidgets.QWidget):
         self.on_btn.clicked.connect(self._turn_on)
         self.off_btn.clicked.connect(self._turn_off)
         self.all_off_btn.clicked.connect(self._turn_all_off)
+        self.pwm_btn.clicked.connect(self._apply_pwm)
+        self.pwm_duty_slider.valueChanged.connect(self.pwm_duty_spin.setValue)
+        self.pwm_duty_spin.valueChanged.connect(self.pwm_duty_slider.setValue)
         self.refresh_btn.clicked.connect(self._refresh_status)
         self.device_combo.currentIndexChanged.connect(self._on_device_selected)
         self.channel_combo.currentIndexChanged.connect(self._on_channel_changed)
@@ -112,8 +140,19 @@ class ExcitationControlTab(QtWidgets.QWidget):
         current_channel = device.get_channel() if hasattr(device, 'get_channel') else 0
         self.channel_combo.setCurrentIndex(current_channel)
         self.channel_combo.blockSignals(False)
+
+        pwm_settings = (
+            device.get_pwm_settings()
+            if callable(getattr(device, "get_pwm_settings", None))
+            else None
+        )
+        if pwm_settings is not None:
+            frequency_hz, duty_percent = pwm_settings
+            self.pwm_frequency_spin.setValue(frequency_hz)
+            self.pwm_duty_spin.setValue(duty_percent)
         
         self._refresh_status()
+        self._update_pwm_controls(device)
     
     def _on_channel_changed(self, index):
         """Handle channel selection change."""
@@ -157,6 +196,30 @@ class ExcitationControlTab(QtWidgets.QWidget):
                 self.state_changed.emit(device.name, False)
             except Exception as e:
                 QtWidgets.QMessageBox.warning(self, "Error", f"Failed to turn all off: {e}")
+
+    def _apply_pwm(self):
+        device = self._get_current_device()
+        if device is None or not callable(getattr(device, "set_pwm", None)):
+            QtWidgets.QMessageBox.warning(
+                self, "PWM unavailable", "The selected excitation device does not support PWM."
+            )
+            return
+        try:
+            device.set_pwm(
+                self.pwm_frequency_spin.value(),
+                self.pwm_duty_spin.value(),
+            )
+            self._refresh_status()
+            self.state_changed.emit(device.name, self.pwm_duty_spin.value() > 0)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "PWM error", f"Failed to apply PWM: {e}")
+
+    def _update_pwm_controls(self, device):
+        supports_pwm = callable(getattr(device, "set_pwm", None))
+        self.pwm_frequency_spin.setEnabled(supports_pwm)
+        self.pwm_duty_slider.setEnabled(supports_pwm)
+        self.pwm_duty_spin.setEnabled(supports_pwm)
+        self.pwm_btn.setEnabled(supports_pwm)
     
     def _refresh_status(self):
         """Refresh the status display."""
@@ -173,13 +236,23 @@ class ExcitationControlTab(QtWidgets.QWidget):
             # Update state label
             if hasattr(device, 'is_on'):
                 is_on = device.is_on()
-                self.device_state_label.setText("ON" if is_on else "OFF")
+                pwm_settings = (
+                    device.get_pwm_settings()
+                    if callable(getattr(device, "get_pwm_settings", None))
+                    else None
+                )
+                if pwm_settings is not None:
+                    frequency_hz, duty_percent = pwm_settings
+                    self.device_state_label.setText(f"PWM {duty_percent}% @ {frequency_hz} Hz")
+                else:
+                    self.device_state_label.setText("ON" if is_on else "OFF")
                 self.device_state_label.setStyleSheet(
                     "color: green; font-weight: bold; font-size: 11px;" if is_on else "color: red; font-weight: bold; font-size: 11px;"
                 )
             else:
                 self.device_state_label.setText("?")
                 self.device_state_label.setStyleSheet("color: gray; font-size: 11px;")
+            self._update_pwm_controls(device)
     
     def _get_current_device(self):
         """Get the currently selected device."""

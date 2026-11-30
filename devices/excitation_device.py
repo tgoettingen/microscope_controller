@@ -52,6 +52,8 @@ class ExcitationDevice(ExcitationSource):
         self._link = None
         self._current_channel = channel
         self._is_on = False
+        self._pwm_frequency_hz: int | None = None
+        self._pwm_duty_percent: int | None = None
         
         # Thread-safe state
         self._lock = threading.Lock()
@@ -91,6 +93,8 @@ class ExcitationDevice(ExcitationSource):
                 self._link = None
                 self.connected = False
                 self._is_on = False
+                self._pwm_frequency_hz = None
+                self._pwm_duty_percent = None
             logger.info("Excitation device %s disconnected", self.name)
         except Exception as e:
             logger.error("Error disconnecting excitation device %s: %s", self.name, e)
@@ -111,7 +115,8 @@ class ExcitationDevice(ExcitationSource):
             "channels": list(range(8)) if self._simulate else ["LED1", "LED_R", "LED_G", "LED_B", "TTL0", "TTL1", "TTL2", "TTL3"],
             "supports_on_off": True,
             "supports_channel_selection": True,
-            "supports_set": True
+            "supports_set": True,
+            "supports_pwm": True,
         }
     
     def on(self) -> None:
@@ -132,6 +137,8 @@ class ExcitationDevice(ExcitationSource):
             try:
                 self._send_command(f"SET {self._current_channel} 1")
                 self._is_on = True
+                self._pwm_frequency_hz = None
+                self._pwm_duty_percent = None
                 logger.debug("Excitation device %s turned ON (channel %d)", self.name, self._current_channel)
             except Exception as e:
                 logger.error("Error turning on excitation device %s: %s", self.name, e)
@@ -152,6 +159,8 @@ class ExcitationDevice(ExcitationSource):
             try:
                 self._send_command(f"SET {self._current_channel} 0")
                 self._is_on = False
+                self._pwm_frequency_hz = None
+                self._pwm_duty_percent = None
                 logger.debug("Excitation device %s turned OFF (channel %d)", self.name, self._current_channel)
             except Exception as e:
                 logger.error("Error turning off excitation device %s: %s", self.name, e)
@@ -174,11 +183,35 @@ class ExcitationDevice(ExcitationSource):
                     raise
             
             self._set_channel_safe(channel)
+
+    def set_pwm(self, frequency_hz: int, duty_percent: int) -> None:
+        """Set the selected output to software PWM with the requested duty cycle."""
+        frequency_hz = int(frequency_hz)
+        duty_percent = int(duty_percent)
+        if not 1 <= frequency_hz <= 5000:
+            raise ValueError("PWM frequency must be between 1 and 5000 Hz")
+        if not 0 <= duty_percent <= 100:
+            raise ValueError("PWM duty cycle must be between 0 and 100 percent")
+
+        with self._lock:
+            if not self.connected:
+                self.connect()
+            self._send_command(
+                f"PWM {self._current_channel} {frequency_hz} {duty_percent}"
+            )
+            self._pwm_frequency_hz = frequency_hz
+            self._pwm_duty_percent = duty_percent
+            self._is_on = duty_percent > 0
     
     def _set_channel_safe(self, channel: int) -> None:
         """Internal method to set channel with proper error handling."""
         try:
-            self._send_command(f"SET {channel} {1 if self._is_on else 0}")
+            if self._pwm_frequency_hz is not None and self._pwm_duty_percent is not None:
+                self._send_command(
+                    f"PWM {channel} {self._pwm_frequency_hz} {self._pwm_duty_percent}"
+                )
+            else:
+                self._send_command(f"SET {channel} {1 if self._is_on else 0}")
             self._current_channel = channel
             logger.debug("Excitation device %s set to channel %d", self.name, channel)
         except Exception as e:
@@ -216,6 +249,12 @@ class ExcitationDevice(ExcitationSource):
         """Check if the excitation source is currently on."""
         with self._lock:
             return self._is_on
+
+    def get_pwm_settings(self) -> tuple[int, int] | None:
+        with self._lock:
+            if self._pwm_frequency_hz is None or self._pwm_duty_percent is None:
+                return None
+            return self._pwm_frequency_hz, self._pwm_duty_percent
     
     def all_off(self) -> None:
         """Turn off all excitation channels."""
@@ -223,6 +262,8 @@ class ExcitationDevice(ExcitationSource):
             self._send_command("ALLOFF")
             with self._lock:
                 self._is_on = False
+                self._pwm_frequency_hz = None
+                self._pwm_duty_percent = None
             logger.info("Excitation device %s all channels turned OFF", self.name)
         except Exception as e:
             logger.error("Error turning off all channels on excitation device %s: %s", self.name, e)
@@ -237,6 +278,8 @@ class SimulatedExcitationDevice(ExcitationSource):
         super().__init__(name)
         self._current_channel = 0
         self._is_on = False
+        self._pwm_frequency_hz: int | None = None
+        self._pwm_duty_percent: int | None = None
         self._channels = ["LED1", "LED_R", "LED_G", "LED_B", "TTL0", "TTL1", "TTL2", "TTL3"]
     
     def connect(self) -> None:
@@ -248,11 +291,15 @@ class SimulatedExcitationDevice(ExcitationSource):
         """Simulate disconnection."""
         self.connected = False
         self._is_on = False
+        self._pwm_frequency_hz = None
+        self._pwm_duty_percent = None
         logger.info("Simulated excitation device %s disconnected", self.name)
     
     def reset(self) -> None:
         """Reset to OFF state."""
         self._is_on = False
+        self._pwm_frequency_hz = None
+        self._pwm_duty_percent = None
         logger.info("Simulated excitation device %s reset", self.name)
     
     def get_capabilities(self) -> Dict[str, Any]:
@@ -263,7 +310,8 @@ class SimulatedExcitationDevice(ExcitationSource):
             "channels": self._channels,
             "supports_on_off": True,
             "supports_channel_selection": True,
-            "supports_set": True
+            "supports_set": True,
+            "supports_pwm": True,
         }
     
     def on(self) -> None:
@@ -273,6 +321,8 @@ class SimulatedExcitationDevice(ExcitationSource):
             self.connect()
         
         self._is_on = True
+        self._pwm_frequency_hz = None
+        self._pwm_duty_percent = None
         logger.debug("Simulated excitation device %s turned ON (channel %s)", 
                     self.name, self._channels[self._current_channel])
     
@@ -283,6 +333,8 @@ class SimulatedExcitationDevice(ExcitationSource):
             self.connect()
         
         self._is_on = False
+        self._pwm_frequency_hz = None
+        self._pwm_duty_percent = None
         logger.debug("Simulated excitation device %s turned OFF (channel %s)", 
                     self.name, self._channels[self._current_channel])
     
@@ -302,6 +354,24 @@ class SimulatedExcitationDevice(ExcitationSource):
     def get_channel(self) -> int:
         """Get current channel."""
         return self._current_channel
+
+    def set_pwm(self, frequency_hz: int, duty_percent: int) -> None:
+        frequency_hz = int(frequency_hz)
+        duty_percent = int(duty_percent)
+        if not 1 <= frequency_hz <= 5000:
+            raise ValueError("PWM frequency must be between 1 and 5000 Hz")
+        if not 0 <= duty_percent <= 100:
+            raise ValueError("PWM duty cycle must be between 0 and 100 percent")
+        if not self.connected:
+            self.connect()
+        self._pwm_frequency_hz = frequency_hz
+        self._pwm_duty_percent = duty_percent
+        self._is_on = duty_percent > 0
+
+    def get_pwm_settings(self) -> tuple[int, int] | None:
+        if self._pwm_frequency_hz is None or self._pwm_duty_percent is None:
+            return None
+        return self._pwm_frequency_hz, self._pwm_duty_percent
     
     def toggle(self) -> None:
         """Toggle on/off state."""
@@ -317,4 +387,6 @@ class SimulatedExcitationDevice(ExcitationSource):
     def all_off(self) -> None:
         """Turn off all channels."""
         self._is_on = False
+        self._pwm_frequency_hz = None
+        self._pwm_duty_percent = None
         logger.info("Simulated excitation device %s all channels turned OFF", self.name)
