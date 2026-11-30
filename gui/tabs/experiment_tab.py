@@ -49,7 +49,7 @@ class ExperimentTab(QtWidgets.QWidget):
         self.window_time_spin.setRange(0.1, 36000.0)
         self.window_time_spin.setDecimals(2)
         self.window_time_spin.setSingleStep(1.0)
-        self.window_time_spin.setValue(5.0)
+        self.window_time_spin.setValue(30.0)
         self.window_time_spin.setSuffix(" s")
 
         self.z_start_spin = QtWidgets.QDoubleSpinBox()

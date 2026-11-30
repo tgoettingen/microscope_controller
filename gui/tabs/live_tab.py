@@ -32,7 +32,7 @@ class LiveTab(QtWidgets.QWidget):
 
         # per-detector moving window buffers
         self._window_size = 200
-        self._strip_window_seconds = 5.0
+        self._strip_window_seconds = 30.0
         # Strip-chart should normally follow the newest samples as a moving window.
         self._follow_strip_x_window = True
         self._strip_chart_running = False
@@ -960,7 +960,7 @@ class LiveTab(QtWidgets.QWidget):
 
         if x1 is None:
             return
-        window_seconds = max(0.001, float(getattr(self, "_strip_window_seconds", 5.0)))
+        window_seconds = max(0.001, float(getattr(self, "_strip_window_seconds", 30.0)))
         x0 = max(0.0, x1 - window_seconds)
         if x0 == x1:
             x1 = x0 + min(1.0, window_seconds)
@@ -4248,7 +4248,7 @@ class LiveTab(QtWidgets.QWidget):
         try:
             self._strip_window_seconds = max(0.001, float(seconds))
         except (TypeError, ValueError):
-            self._strip_window_seconds = 5.0
+            self._strip_window_seconds = 30.0
         self._follow_strip_chart_window()
 
     # -----------------------------

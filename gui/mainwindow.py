@@ -3847,7 +3847,7 @@ class MainWindow(QtWidgets.QMainWindow):
       # Apply moving window length (seconds) to the sample-buffer length.
       try:
          interval_s = float(cfg.get("interval_s", 0.05))
-         window_s = float(cfg.get("window_time_s", 5.0))
+         window_s = float(cfg.get("window_time_s", 30.0))
          try:
             self.live_tab.set_strip_window_seconds(window_s)
          except Exception:
