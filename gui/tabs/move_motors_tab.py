@@ -9,8 +9,6 @@ from devices.base import StageXY, FocusZ
 import json
 from pathlib import Path
 
-# Constants for sizing
-POSITION_BLOCK_SIZE = 250  # Size of the 2D position visualization widget
 SLIDER_RANGE = 1000  # Normalized slider range
 AUTO_REFRESH_INTERVAL_MS = 500  # Live mode refresh interval in milliseconds
 SLIDER_RANGE = 1000  # Normalized slider range
@@ -39,7 +37,11 @@ class PositionBlockWidget(QtWidgets.QWidget):
         self._is_dragging = False
         self.aspect_ratio = None  # Aspect ratio constraint (width/height)
         self.y_axis_swapped = False  # Y axis swapped flag
-        self.setMinimumSize(POSITION_BLOCK_SIZE, POSITION_BLOCK_SIZE)
+        self.setMinimumSize(150, 150)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
         self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
     
     def set_aspect_ratio(self, ratio):
@@ -384,7 +386,6 @@ class StageControlTab(QtWidgets.QWidget):
         self._position_refresh_in_flight = False
         self._keep_aspect_ratio = True  # Default: keep aspect ratio ON
         self._aspect_ratio = 1.0  # Will be calculated from range
-        self._xy_width = POSITION_BLOCK_SIZE  # Dynamic width for XY controls
         self._load_config()
         self._build_ui()
         self._setup_position_timer()
@@ -478,7 +479,6 @@ class StageControlTab(QtWidgets.QWidget):
         self.device_status_label = QtWidgets.QLabel("⚠ No devices loaded")
         self.device_status_label.setStyleSheet("background-color: #FFF3E0; color: #E65100; padding: 6px; border-radius: 4px; font-weight: bold;")
         self.device_status_label.setWordWrap(True)
-        layout.addWidget(self.device_status_label)
         
         # Live mode switch
         control_row = QtWidgets.QHBoxLayout()
@@ -497,7 +497,6 @@ class StageControlTab(QtWidgets.QWidget):
         control_row.addWidget(self.aspect_ratio_switch)
         
         control_row.addStretch()
-        layout.addLayout(control_row)
         
         # Main controls layout - XY on left, Z on right
         main_controls_layout = QtWidgets.QHBoxLayout()
@@ -536,26 +535,13 @@ class StageControlTab(QtWidgets.QWidget):
         else:
             self._aspect_ratio = 1.0
         
-        # Calculate initial width based on aspect ratio
-        base_size = POSITION_BLOCK_SIZE
-        if self._keep_aspect_ratio and self._aspect_ratio is not None:
-            if self._aspect_ratio > 1.2:
-                self._xy_width = int(base_size * 1.2)
-            elif self._aspect_ratio < 0.8:
-                self._xy_width = int(base_size * 0.8)
-            else:
-                self._xy_width = base_size
-        else:
-            self._xy_width = base_size
-        
-        # Ensure minimum width
-        self._xy_width = max(150, self._xy_width)
-        
         # Position block - place directly in grid, no container
         self.position_block = PositionBlockWidget()
         self.position_block.set_limits(x_min, x_max, y_min, y_max)
-        self.position_block.setFixedSize(self._xy_width, POSITION_BLOCK_SIZE)
-        self.position_block.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.position_block.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
         self.position_block.position_clicked.connect(self._on_position_block_clicked)
         self.position_block.position_drag_started.connect(self._on_drag_started)
         self.position_block.position_dragged.connect(self._on_dragged)
@@ -570,12 +556,6 @@ class StageControlTab(QtWidgets.QWidget):
         
         # Add position block directly to grid
         xy_grid.addWidget(self.position_block, 1, 1, 2, 1)  # Row 1-2, col 1
-        
-        # Print initial sizes
-        print(f"Initial setup:")
-        print(f"Position Block setFixedSize: {self._xy_width}x{POSITION_BLOCK_SIZE}")
-        print(f"X slider setFixedWidth: {self._xy_width}")
-        print("-" * 50)
         
         # Row 0: Y label (col 0) and Y spinbox (col 1)
         y_label = QtWidgets.QLabel("Y:")
@@ -607,8 +587,10 @@ class StageControlTab(QtWidgets.QWidget):
         
         # Row 3: X slider (col 1) - wrap in container to enforce fixed width
         self.x_slider_container = QtWidgets.QWidget()
-        self.x_slider_container.setFixedWidth(self._xy_width)
-        self.x_slider_container.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.x_slider_container.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
         x_slider_layout = QtWidgets.QHBoxLayout(self.x_slider_container)
         x_slider_layout.setContentsMargins(0, 0, 0, 0)
         x_slider_layout.setSpacing(0)
@@ -644,7 +626,7 @@ class StageControlTab(QtWidgets.QWidget):
         
         # Set column stretches - fixed 3-column layout
         xy_grid.setColumnStretch(0, 0)  # Labels - fixed width
-        xy_grid.setColumnStretch(1, 0)  # Spinboxes/slider - fixed width (controlled by setFixedWidth)
+        xy_grid.setColumnStretch(1, 1)  # Position visualization and X slider expand with the panel
         xy_grid.setColumnStretch(2, 0)  # Current values - fixed width
         
         # Set row stretches
@@ -654,6 +636,8 @@ class StageControlTab(QtWidgets.QWidget):
         xy_grid.setRowStretch(3, 0)  # X slider - fixed height
         xy_grid.setRowStretch(4, 0)  # X label/spinbox - fixed height
         
+        xy_group_layout.addWidget(self.device_status_label)
+        xy_group_layout.addLayout(control_row)
         xy_layout.addLayout(xy_grid)
         xy_group_layout.addWidget(xy_container)
         main_controls_layout.addWidget(xy_group)
@@ -702,12 +686,13 @@ class StageControlTab(QtWidgets.QWidget):
         self.z_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Vertical)
         self.z_slider.setRange(0, SLIDER_RANGE)
         self.z_slider.setValue(0)
-        self.z_slider.setFixedWidth(20)
-        self.z_slider.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Expanding)
+        self.z_slider.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
         z_layout.addWidget(self.z_slider)
         
         z_group.setLayout(z_layout)
-        z_group.setMaximumWidth(100)  # Keep Z controls compact
         main_controls_layout.addWidget(z_group)
         
         layout.addLayout(main_controls_layout)
@@ -731,7 +716,7 @@ class StageControlTab(QtWidgets.QWidget):
         action_layout.addWidget(self.refresh_btn)
         action_layout.addStretch()
         
-        layout.addLayout(action_layout)
+        xy_group_layout.addLayout(action_layout)
         
         layout.addStretch(1)
         
@@ -790,73 +775,11 @@ class StageControlTab(QtWidgets.QWidget):
     def _on_aspect_ratio_toggled(self, checked):
         """Handle aspect ratio toggle."""
         self._keep_aspect_ratio = checked
-        # Update position block aspect ratio
-        if hasattr(self, 'position_block'):
-            if checked:
-                self.position_block.set_aspect_ratio(self._aspect_ratio)
-            else:
-                self.position_block.set_aspect_ratio(None)  # No aspect ratio constraint
-        
-        # Recalculate and update size based on aspect ratio
-        base_size = POSITION_BLOCK_SIZE
-        if self._keep_aspect_ratio and self._aspect_ratio is not None:
-            if self._aspect_ratio > 1.2:
-                # Wide: increase width
-                new_width = int(base_size * 1.2)
-                new_height = base_size
-            elif self._aspect_ratio < 0.8:
-                # Narrow: decrease width
-                new_width = int(base_size * 0.8)
-                new_height = base_size
-            else:
-                # Square: keep base size
-                new_width = base_size
-                new_height = base_size
-        else:
-            # No aspect ratio: keep base size
-            new_width = base_size
-            new_height = base_size
-        
-        # Update position block size
-        self.position_block.setFixedSize(new_width, new_height)
-        self._xy_width = new_width
-        
-        # Update X slider container width if it exists
-        if hasattr(self, 'x_slider_container'):
-            print(f"Updating X slider container width from {self.x_slider_container.width()} to {self._xy_width}")
-            self.x_slider_container.setFixedWidth(self._xy_width)
-            self.x_slider_container.updateGeometry()
-        
-        # Trigger layout update
+        self.position_block.set_aspect_ratio(
+            self._aspect_ratio if checked else None
+        )
         self.position_block.updateGeometry()
         self.xy_container.updateGeometry()
-        
-        # Force UI to process layout changes
-        QtWidgets.QApplication.processEvents()
-        
-        # Print info including actual rendered sizes and margins
-        print(f"Aspect Ratio Toggled: {checked}")
-        print(f"Aspect Ratio Value: {self._aspect_ratio:.2f}")
-        print(f"Position Block setFixedSize: {new_width}x{new_height}")
-        print(f"Position Block actual size: {self.position_block.width()}x{self.position_block.height()}")
-        pb_layout = self.position_block.layout()
-        if pb_layout:
-            margins = pb_layout.contentsMargins()
-            print(f"Position Block layout margins: left={margins.left()}, top={margins.top()}, right={margins.right()}, bottom={margins.bottom()}")
-        else:
-            print(f"Position Block has no layout")
-        print(f"X slider setFixedWidth: {self._xy_width}")
-        print(f"X slider actual size: {self.x_slider.width()}x{self.x_slider.height()}")
-        if hasattr(self, 'x_slider_container'):
-            print(f"X slider container setFixedWidth: {self._xy_width}")
-            print(f"X slider container actual size: {self.x_slider_container.width()}x{self.x_slider_container.height()}")
-        xs_layout = self.x_slider.layout()
-        if xs_layout:
-            margins = xs_layout.contentsMargins()
-            print(f"X slider layout margins: left={margins.left()}, top={margins.top()}, right={margins.right()}, bottom={margins.bottom()}")
-        else:
-            print(f"X slider has no layout")
-        print("-" * 50)
     
     def _on_drag_started(self, x, y):
         """Handle drag start in live mode."""
@@ -1036,7 +959,7 @@ class StageControlTab(QtWidgets.QWidget):
     
     def _setup_position_timer(self):
         """Set up automatic position reading timer (500ms interval)."""
-        self.position_timer = QtCore.QTimer()
+        self.position_timer = QtCore.QTimer(self)
         self.position_timer.timeout.connect(self._auto_refresh_position)
         # Don't start timer by default (normal mode = no auto-refresh)
         # Timer will be started when live mode is enabled
@@ -1473,7 +1396,8 @@ class StageControlTab(QtWidgets.QWidget):
         self._emergency_stopped = bool(stopped)
         if self._emergency_stopped:
             self._pending_xy_target = None
-        self.setEnabled(not self._emergency_stopped)
+        self.xy_group.setEnabled(not self._emergency_stopped)
+        self.z_group.setEnabled(not self._emergency_stopped)
     
     @pyqtSlot()
     def _refresh_position(self):

@@ -361,7 +361,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
          
          # Reload Stage Control panel if visible
-         if hasattr(self, 'stage_control_dock') and self.stage_control_dock.isVisible():
+         if (
+            (hasattr(self, 'stage_control_dock') and self.stage_control_dock.isVisible())
+            or (hasattr(self, 'z_position_dock') and self.z_position_dock.isVisible())
+         ):
             if hasattr(self, 'stage_control_tab') and self.stage_control_tab:
                logger.info("Reloading Stage Control panel after initialization")
                self.stage_control_tab.set_stage(self.stage)
@@ -1164,6 +1167,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "plot": getattr(self, "plot_dock", None),
             "detctl": getattr(self, "detctl_dock", None),
             "stage_control": getattr(self, "stage_control_dock", None),
+            "z_position": getattr(self, "z_position_dock", None),
             "excitation_control": getattr(self, "excitation_control_dock", None),
             "stage_calibration": getattr(self, "stage_calibration_dock", None),
          }
@@ -1369,6 +1373,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ("plot", getattr(self, "plot_dock", None)),
             ("detctl", getattr(self, "detctl_dock", None)),
             ("stage_control", getattr(self, "stage_control_dock", None)),
+            ("z_position", getattr(self, "z_position_dock", None)),
             ("excitation_control", getattr(self, "excitation_control_dock", None)),
             ("stage_calibration", getattr(self, "stage_calibration_dock", None)),
             ("plugin", getattr(self, "plugin_dock", None)),
@@ -1797,7 +1802,7 @@ class MainWindow(QtWidgets.QMainWindow):
          self._install_dock_context_menu(self.detctl_dock, "detctl")
          self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, self.detctl_dock)
 
-         # Stage Control dock
+         # Separate XY and Z position docks backed by one shared controller.
          try:
             from gui.tabs.move_motors_tab import StageControlTab
          except ImportError:
@@ -1808,31 +1813,48 @@ class MainWindow(QtWidgets.QMainWindow):
                StageControlTab = None
          
          if StageControlTab is not None:
-            self.stage_control_tab = StageControlTab(config_path=self._config_path)
-            self.stage_control_dock = QtWidgets.QDockWidget("Stage", self)
-            self.stage_control_dock.setObjectName("dock_stage_control")
-            self.stage_control_dock.setWidget(self.stage_control_tab)
-            self.stage_control_dock.setAllowedAreas(
-               QtCore.Qt.DockWidgetArea.LeftDockWidgetArea |
-               QtCore.Qt.DockWidgetArea.RightDockWidgetArea |
-               QtCore.Qt.DockWidgetArea.TopDockWidgetArea |
-               QtCore.Qt.DockWidgetArea.BottomDockWidgetArea
-            )
-            self.stage_control_dock.setFeatures(
-               QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable |
-               QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable |
-               QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetClosable
-            )
-            self._install_dock_context_menu(self.stage_control_dock, "stage_control")
-            self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, self.stage_control_dock)
-            # Initially hide it
-            self.stage_control_dock.setVisible(False)
-            # Connect dock close event to cleanup
-            self.stage_control_dock.closeEvent = lambda e: self._cleanup_stage_control(e)
-            logger.info("Stage Control dock created successfully")
+            self.stage_control_tab = StageControlTab(config_path=self._config_path, parent=self)
+            self.stage_control_tab.xy_group.setTitle("")
+            self.stage_control_tab.z_group.setTitle("")
+            for title, attribute, object_name, panel, dock_id in (
+               (
+                  "XY Position",
+                  "stage_control_dock",
+                  "dock_stage_control",
+                  self.stage_control_tab.xy_group,
+                  "stage_control",
+               ),
+               (
+                  "Z Position",
+                  "z_position_dock",
+                  "dock_z_position",
+                  self.stage_control_tab.z_group,
+                  "z_position",
+               ),
+            ):
+               dock = QtWidgets.QDockWidget(title, self)
+               dock.setObjectName(object_name)
+               dock.setWidget(panel)
+               dock.setAllowedAreas(
+                  QtCore.Qt.DockWidgetArea.LeftDockWidgetArea |
+                  QtCore.Qt.DockWidgetArea.RightDockWidgetArea |
+                  QtCore.Qt.DockWidgetArea.TopDockWidgetArea |
+                  QtCore.Qt.DockWidgetArea.BottomDockWidgetArea
+               )
+               dock.setFeatures(
+                  QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable |
+                  QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable |
+                  QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetClosable
+               )
+               self._install_dock_context_menu(dock, dock_id)
+               self.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
+               dock.setVisible(False)
+               setattr(self, attribute, dock)
+            logger.info("XY and Z position docks created successfully")
          else:
             self.stage_control_tab = None
             self.stage_control_dock = None
+            self.z_position_dock = None
             logger.warning("Stage Control dock could not be created - StageControlTab import failed")
 
          # Excitation Control dock
@@ -3145,6 +3167,7 @@ class MainWindow(QtWidgets.QMainWindow):
             getattr(self, "plot_dock", None),
             getattr(self, "detctl_dock", None),
             getattr(self, "stage_control_dock", None),
+            getattr(self, "z_position_dock", None),
             getattr(self, "excitation_control_dock", None),
             getattr(self, "stage_calibration_dock", None),
          ]
@@ -3270,6 +3293,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ("camctl", getattr(self, "camctl_dock", None)),
             ("detctl", getattr(self, "detctl_dock", None)),
             ("stage_control", getattr(self, "stage_control_dock", None)),
+            ("z_position", getattr(self, "z_position_dock", None)),
             ("excitation_control", getattr(self, "excitation_control_dock", None)),
             ("stage_calibration", getattr(self, "stage_calibration_dock", None)),
          ]
@@ -3688,21 +3712,35 @@ class MainWindow(QtWidgets.QMainWindow):
          # Add separator and new dock items
          view_menu.addSeparator()
          
-         # Stage Control
+         # XY and Z position docks
          if hasattr(self, 'stage_control_dock') and self.stage_control_dock is not None:
             try:
-               stage_control_act = QAction("Stage", self, checkable=True)
+               stage_control_act = QAction("XY Position", self, checkable=True)
                stage_control_act.setChecked(False)
                stage_control_act.triggered.connect(lambda checked: self._toggle_stage_control_dock(checked))
                view_menu.addAction(stage_control_act)
                if not hasattr(self, '_view_dock_actions'):
                   self._view_dock_actions = {}
                self._view_dock_actions["stage_control"] = stage_control_act
-               logger.info("Added Stage to View menu")
+               logger.info("Added XY Position to View menu")
             except Exception as e:
-               logger.error("Failed to add Stage to View menu: %s", e)
+               logger.error("Failed to add XY Position to View menu: %s", e)
          else:
-            logger.warning("Stage Control dock not available for View menu")
+            logger.warning("XY Position dock not available for View menu")
+
+         if hasattr(self, 'z_position_dock') and self.z_position_dock is not None:
+            try:
+               z_position_act = QAction("Z Position", self, checkable=True)
+               z_position_act.setChecked(False)
+               z_position_act.triggered.connect(
+                  lambda checked: self._toggle_z_position_dock(checked)
+               )
+               view_menu.addAction(z_position_act)
+               if not hasattr(self, '_view_dock_actions'):
+                  self._view_dock_actions = {}
+               self._view_dock_actions["z_position"] = z_position_act
+            except Exception as e:
+               logger.error("Failed to add Z Position to View menu: %s", e)
          
          # Excitation Control
          if hasattr(self, 'excitation_control_dock') and self.excitation_control_dock is not None:
@@ -3779,6 +3817,28 @@ class MainWindow(QtWidgets.QMainWindow):
          self.stage_control_dock.raise_()
       else:
          self.stage_control_dock.setVisible(False)
+      return True
+
+   def _toggle_z_position_dock(self, checked: bool):
+      """Toggle Z Position dock visibility and ensure devices are ready."""
+      if checked:
+         if not self.devices_built or self.devices_released:
+            logger.info("Building devices for Z Position panel")
+            if not self._build_devices_now():
+               QtWidgets.QMessageBox.critical(
+                  self, "Device Error", "Could not build devices. Review the application log."
+               )
+               return False
+
+         if self.stage_control_tab is not None:
+            self.stage_control_tab.set_stage(self.stage)
+            self.stage_control_tab.set_focus(self.focus)
+            self.stage_control_tab.set_config_path(self._config_path)
+
+         self.z_position_dock.setVisible(True)
+         self.z_position_dock.raise_()
+      else:
+         self.z_position_dock.setVisible(False)
       return True
 
    def _cleanup_stage_control(self, event):
@@ -3876,9 +3936,16 @@ class MainWindow(QtWidgets.QMainWindow):
          # Toggle the dock visibility
          current_visible = self.stage_control_dock.isVisible()
          self._toggle_stage_control_dock(not current_visible)
+         if self.z_position_dock is not None:
+            self._toggle_z_position_dock(not current_visible)
          # Update menu item state
          if hasattr(self, '_view_dock_actions') and 'stage_control' in self._view_dock_actions:
             act = self._view_dock_actions['stage_control']
+            act.blockSignals(True)
+            act.setChecked(not current_visible)
+            act.blockSignals(False)
+         if hasattr(self, '_view_dock_actions') and 'z_position' in self._view_dock_actions:
+            act = self._view_dock_actions['z_position']
             act.blockSignals(True)
             act.setChecked(not current_visible)
             act.blockSignals(False)
@@ -6628,7 +6695,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(f"Hardware config loaded and devices opened: {path}", 5000)
             
             # Reload Stage Control panel if it's visible
-            if hasattr(self, 'stage_control_dock') and self.stage_control_dock.isVisible():
+            if (
+               (hasattr(self, 'stage_control_dock') and self.stage_control_dock.isVisible())
+               or (hasattr(self, 'z_position_dock') and self.z_position_dock.isVisible())
+            ):
                try:
                   logger.info("Reloading Stage Control panel after hardware config change")
                   if hasattr(self, 'stage_control_tab') and self.stage_control_tab:

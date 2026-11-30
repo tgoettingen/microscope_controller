@@ -98,7 +98,18 @@ class StageControlResponsivenessTests(unittest.TestCase):
         self.assertEqual(tab.xy_group.title(), "XY Position")
         self.assertEqual(tab.z_group.title(), "Z Position")
         self.assertTrue(tab.xy_group.isAncestorOf(tab.position_block))
+        self.assertTrue(tab.xy_group.isAncestorOf(tab.device_status_label))
+        self.assertTrue(tab.xy_group.isAncestorOf(tab.move_btn))
         self.assertTrue(tab.z_group.isAncestorOf(tab.z_slider))
+        self.assertEqual(
+            tab.position_block.sizePolicy().horizontalPolicy(),
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
+        self.assertEqual(
+            tab.x_slider_container.sizePolicy().horizontalPolicy(),
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
+        self.assertGreater(tab.z_group.maximumWidth(), 100)
         tab.close()
 
     def test_status_bar_refresh_reads_hardware_off_the_ui_thread(self):
