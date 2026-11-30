@@ -33,6 +33,7 @@ import json
 import os
 import logging
 from core.config_validation import validate_device_config
+from core.device_registry import build_registered_device
 from devices.multimeter import Multimeter
 from devices.standa_stage import StandaStageXY
 from devices.simulated import SimulatedCamera, SimulatedDetector, SimulatedFilterWheel, SimulatedLight, SimulatedFocus, SimulatedStageXY
@@ -57,7 +58,9 @@ logger = logging.getLogger(__name__)
 
 
 def save_config(cfg: dict, path: str = "config/default_devices.json") -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2)
 
@@ -300,7 +303,10 @@ def _build_devices(config_path, resources):
     # Stage
     stage_cfg = cfg.get("stage", {"type": "simulated"})
     stage_type = stage_cfg.get("type", "simulated") if isinstance(stage_cfg, dict) else "simulated"
-    if stage_cfg.get("type") == "StandaStageXY":
+    registered, stage = build_registered_device("stage", stage_cfg)
+    if registered:
+        stage_type_for_motor = stage_type
+    elif stage_cfg.get("type") == "StandaStageXY":
         motors_cfg = stage_cfg.get("motors", {})
         x_motor_cfg = motors_cfg.get("x", {}) if isinstance(motors_cfg, dict) else {}
         y_motor_cfg = motors_cfg.get("y", {}) if isinstance(motors_cfg, dict) else {}
@@ -372,7 +378,10 @@ def _build_devices(config_path, resources):
     # Focus
     focus_cfg = cfg.get("focus", {"type": "simulated"})
     focus_type = focus_cfg.get("type", "simulated") if isinstance(focus_cfg, dict) else "simulated"
-    if focus_cfg.get("type") == "simulated":
+    registered, focus = build_registered_device("focus", focus_cfg)
+    if registered:
+        pass
+    elif focus_cfg.get("type") == "simulated":
         focus = SimulatedFocus()
     else:
         focus = SimulatedFocus()  # default
@@ -407,7 +416,10 @@ def _build_devices(config_path, resources):
 
     # Camera
     camera_cfg = cfg.get("camera", {"type": "simulated"})
-    if camera_cfg.get("type") == "simulated":
+    registered, camera = build_registered_device("camera", camera_cfg)
+    if registered:
+        pass
+    elif camera_cfg.get("type") == "simulated":
         camera = SimulatedCamera()
     else:
         camera = SimulatedCamera()  # default
@@ -415,7 +427,10 @@ def _build_devices(config_path, resources):
 
     # Light
     light_cfg = cfg.get("light", {"type": "simulated"})
-    if light_cfg.get("type") == "simulated":
+    registered, light = build_registered_device("light", light_cfg)
+    if registered:
+        pass
+    elif light_cfg.get("type") == "simulated":
         light = SimulatedLight()
     else:
         light = SimulatedLight()  # default
@@ -434,7 +449,10 @@ def _build_devices(config_path, resources):
 
     # Filter Wheel
     fw_cfg = cfg.get("filter_wheel", {"type": "simulated"})
-    if fw_cfg.get("type") == "simulated":
+    registered, fw = build_registered_device("filter_wheel", fw_cfg)
+    if registered:
+        pass
+    elif fw_cfg.get("type") == "simulated":
         fw = SimulatedFilterWheel()
     else:
         fw = SimulatedFilterWheel()  # default
@@ -446,7 +464,10 @@ def _build_devices(config_path, resources):
     if isinstance(detector_cfg, list):
         detectors = []
         for idx, dc in enumerate(detector_cfg):
-            if dc.get("type") == "simulated":
+            registered, d = build_registered_device("detector", dc)
+            if registered:
+                resources.append(d)
+            elif dc.get("type") == "simulated":
                 d = SimulatedDetector()
                 resources.append(d)
                 d.set_scale(dc.get("scale", 1.0), dc.get("offset", 0.0))
@@ -503,7 +524,10 @@ def _build_devices(config_path, resources):
             detectors.append(d)
         detector = detectors
     else:
-        if detector_cfg.get("type") == "simulated":
+        registered, detector = build_registered_device("detector", detector_cfg)
+        if registered:
+            resources.append(detector)
+        elif detector_cfg.get("type") == "simulated":
             detector = SimulatedDetector()
             resources.append(detector)
             detector.set_scale(detector_cfg.get("scale", 1.0), detector_cfg.get("offset", 0.0))
@@ -560,7 +584,10 @@ def _build_devices(config_path, resources):
                 raise ValueError("Each excitation device configuration must be an object")
             exc_type = exc_cfg.get("type", "simulated")
             exc_name = exc_cfg.get("name", f"excitation_{len(excitation)}")
-            if exc_type == "ExcitationDevice" and not exc_cfg.get("simulate", False):
+            registered, exc_device = build_registered_device("excitation", exc_cfg)
+            if registered:
+                pass
+            elif exc_type == "ExcitationDevice" and not exc_cfg.get("simulate", False):
                 exc_device = ExcitationDevice(
                     name=exc_name,
                     port=exc_cfg.get("port"),
@@ -572,7 +599,10 @@ def _build_devices(config_path, resources):
             resources.append(exc_device)
             excitation.append(exc_device)
     elif isinstance(excitation_cfg, dict):
-        if (
+        registered, excitation = build_registered_device("excitation", excitation_cfg)
+        if registered:
+            pass
+        elif (
             excitation_cfg.get("type") == "ExcitationDevice"
             and not excitation_cfg.get("simulate", False)
         ):
@@ -585,6 +615,7 @@ def _build_devices(config_path, resources):
         else:
             excitation = SimulatedExcitationDevice(name="excitation")
         resources.append(excitation)
+
     else:
         excitation = SimulatedExcitationDevice(name="excitation")
         resources.append(excitation)

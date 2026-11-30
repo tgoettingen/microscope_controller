@@ -51,7 +51,8 @@ try:
 except Exception:
    pass
 
-from core.factory import load_config
+from core.factory import load_config, save_config
+from gui.dialogs.hardware_config_dialog import HardwareConfigDialog
 from core.device_session import DeviceSession
 from core.orchestrator import Orchestrator
 from core.safety import send_emergency_commands
@@ -2412,6 +2413,9 @@ class MainWindow(QtWidgets.QMainWindow):
       load_hw_cfg = QAction("Load Hardware Config…", self)
       load_hw_cfg.triggered.connect(self.load_hardware_config)
       file_menu.addAction(load_hw_cfg)
+      configure_hw = QAction("Configure Hardware…", self)
+      configure_hw.triggered.connect(self.configure_hardware)
+      file_menu.addAction(configure_hw)
       file_menu.addSeparator()
 
       save_exp = QAction("Save Experiment", self)
@@ -6647,16 +6651,65 @@ class MainWindow(QtWidgets.QMainWindow):
          return
 
       try:
-         cfg = load_config(path)
+         self._activate_hardware_config(path)
       except Exception as exc:
-         QtWidgets.QMessageBox.warning(self, "Load Hardware Config", f"Could not read {path}:\n{exc}")
+         logger.exception("Could not activate hardware config %s", path)
+         QtWidgets.QMessageBox.warning(self, "Load Hardware Config", f"Could not activate {path}:\n{exc}")
+
+   def configure_hardware(self):
+      """Edit the active hardware profile with a guided form and reconnect."""
+      try:
+         config = load_config(self._config_path)
+      except Exception as exc:
+         QtWidgets.QMessageBox.warning(
+            self, "Configure Hardware",
+            f"Could not read the active hardware profile:\n{exc}",
+         )
          return
 
+      dialog = HardwareConfigDialog(config, self._config_path, self)
+      if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+         return
+
+      path = dialog.profile_path()
+      try:
+         config = dialog.hardware_config()
+         from core.config_validation import validate_device_config
+
+         validate_device_config(config)
+         if not self._release_current_devices():
+            return
+         save_config(config, path)
+      except Exception as exc:
+         restore_message = ""
+         if not self.device_session.has_devices:
+            if not self._build_devices_now():
+               logger.error("Could not restore devices after hardware profile save failed")
+               restore_message = "\nThe previous hardware profile could not be reconnected."
+         QtWidgets.QMessageBox.warning(
+            self, "Configure Hardware",
+            f"Could not save the hardware profile:\n{exc}{restore_message}",
+         )
+         return
+
+      try:
+         self._activate_hardware_config(path, devices_released=True)
+      except Exception as exc:
+         logger.exception("Could not activate configured hardware profile %s", path)
+         QtWidgets.QMessageBox.warning(
+            self, "Configure Hardware",
+            f"The profile was saved, but could not be activated:\n{exc}",
+         )
+
+   def _activate_hardware_config(self, path: str, devices_released: bool = False) -> None:
+      """Release current hardware, select a profile, and open its devices."""
+      load_config(path)
+
       # Close/disconnect any currently-open hardware before switching configs.
-      if not self._release_current_devices():
+      if not devices_released and not self._release_current_devices():
          QtWidgets.QMessageBox.warning(
             self,
-            "Load Hardware Config",
+            "Hardware Configuration",
             "The current hardware could not be fully released. Stop active runs "
             "and close any other program using its COM ports, then try again.",
          )
@@ -6729,7 +6782,7 @@ class MainWindow(QtWidgets.QMainWindow):
             
          else:
             QtWidgets.QMessageBox.warning(
-               self, "Load Hardware Config",
+               self, "Hardware Configuration",
                f"Config loaded, but some hardware could not be opened.\nCheck connections, then retry.\n\n{path}",
             )
             self.statusBar().showMessage(f"Hardware config loaded (devices NOT opened): {path}", 6000)

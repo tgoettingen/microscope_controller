@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,10 +10,23 @@ from core.config_validation import (
     validate_multiaxis_scan_data,
 )
 from core.experiment import ChannelConfig
-from core.factory import load_config
+from core.factory import load_config, save_config
 
 
 class DeviceConfigValidationTests(unittest.TestCase):
+    def test_saves_profile_to_filename_without_parent_directory(self):
+        original_dir = os.getcwd()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            try:
+                os.chdir(temp_dir)
+                save_config({"camera": {"type": "simulated"}}, "devices.json")
+                self.assertEqual(
+                    json.loads(Path("devices.json").read_text(encoding="utf-8")),
+                    {"camera": {"type": "simulated"}},
+                )
+            finally:
+                os.chdir(original_dir)
+
     def test_accepts_valid_scaled_device_configuration(self):
         validate_device_config(
             {
