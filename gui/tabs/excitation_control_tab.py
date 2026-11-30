@@ -67,6 +67,9 @@ class ExcitationControlTab(QtWidgets.QWidget):
         pwm_layout.setSpacing(4)
         pwm_layout.addWidget(QtWidgets.QLabel("PWM freq (Hz):"))
         self.pwm_frequency_spin = QtWidgets.QSpinBox()
+        self.pwm_frequency_spin.setButtonSymbols(
+            QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons
+        )
         self.pwm_frequency_spin.setRange(1, 5000)
         self.pwm_frequency_spin.setValue(1000)
         self.pwm_frequency_spin.setMaximumWidth(85)
@@ -78,6 +81,9 @@ class ExcitationControlTab(QtWidgets.QWidget):
         self.pwm_duty_slider.setToolTip("PWM duty cycle; lower percentages reduce average output power")
         pwm_layout.addWidget(self.pwm_duty_slider, 1)
         self.pwm_duty_spin = QtWidgets.QSpinBox()
+        self.pwm_duty_spin.setButtonSymbols(
+            QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons
+        )
         self.pwm_duty_spin.setRange(0, 100)
         self.pwm_duty_spin.setSuffix("%")
         self.pwm_duty_spin.setValue(50)

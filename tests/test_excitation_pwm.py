@@ -53,6 +53,14 @@ class ExcitationPwmTests(unittest.TestCase):
     def test_control_panel_applies_selected_frequency_and_duty(self):
         device = SimulatedExcitationDevice("test")
         panel = ExcitationControlTab([device])
+        self.assertEqual(
+            panel.pwm_frequency_spin.buttonSymbols(),
+            QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons,
+        )
+        self.assertEqual(
+            panel.pwm_duty_spin.buttonSymbols(),
+            QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons,
+        )
         panel.pwm_frequency_spin.setValue(1500)
         panel.pwm_duty_spin.setValue(20)
 
