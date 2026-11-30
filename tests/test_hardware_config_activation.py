@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6 import QtCore, QtWidgets
+
+from core.factory import load_config
+from gui.mainwindow import MainWindow
+
+
+class HardwareConfigActivationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_device_build_does_not_block_the_gui_event_loop(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile = str(Path(temp_dir) / "simulated.json")
+            load_config(profile)
+            window = MainWindow(profile)
+            release_build = threading.Event()
+            build_started = threading.Event()
+            build_finished = threading.Event()
+            try:
+                self.assertTrue(window.devices_built)
+                self.assertTrue(window._release_current_devices())
+                original_build = window.device_session.build
+
+                def delayed_build(path):
+                    build_started.set()
+                    release_build.wait(timeout=1)
+                    result = original_build(path)
+                    build_finished.set()
+                    return result
+
+                window.device_session.build = delayed_build
+                window._activate_hardware_config(profile, devices_released=True)
+
+                loop = QtCore.QEventLoop()
+                QtCore.QTimer.singleShot(0, loop.quit)
+                loop.exec()
+
+                self.assertTrue(build_started.wait(timeout=1))
+                self.assertFalse(build_finished.is_set())
+
+                release_build.set()
+                deadline = time.monotonic() + 4
+                while not window.devices_built and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+
+                self.assertTrue(window.devices_built)
+                self.assertTrue(build_finished.is_set())
+            finally:
+                release_build.set()
+                worker = window._hardware_build_thread
+                if worker is not None:
+                    worker.join(timeout=3)
+                self.app.processEvents()
+                if window.device_session.has_devices:
+                    window._release_current_devices()
+                window.hide()
+                window.deleteLater()
+                self.app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main()

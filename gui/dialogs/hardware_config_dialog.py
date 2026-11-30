@@ -53,6 +53,7 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("Configure Hardware")
         self.setMinimumSize(680, 560)
+        self.setSizeGripEnabled(True)
         self._original = deepcopy(config)
         self.fields: dict[str, dict[str, Any]] = {}
         self._detector_rows: list[dict[str, Any]] = []
@@ -850,12 +851,13 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         )
         layout = page.layout()
         self.detector_container = QtWidgets.QWidget()
+        self.detector_container.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
         self.detector_layout = QtWidgets.QVBoxLayout(self.detector_container)
         self.detector_layout.setContentsMargins(0, 0, 0, 0)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.detector_container)
-        layout.insertWidget(1, scroll, 1)
+        layout.insertWidget(1, self.detector_container, 1)
         self.add_detector_button = QtWidgets.QPushButton("Add detector")
         self.add_detector_button.clicked.connect(lambda: self._add_detector({}))
         layout.insertWidget(2, self.add_detector_button)
@@ -946,6 +948,11 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         row["_profiled"] = bool(config)
         row["_original_type"] = config.get("type")
         row["_status_label"] = QtWidgets.QLabel()
+        row["_status_label"].setWordWrap(True)
+        row["_status_label"].setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         row["_status_label"].setProperty(
             "probe_key", f"detector:{id(row['_status_label'])}"
         )
@@ -1026,6 +1033,11 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         row["_profiled"] = bool(config)
         row["_original_type"] = config.get("type")
         row["_status_label"] = QtWidgets.QLabel()
+        row["_status_label"].setWordWrap(True)
+        row["_status_label"].setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         row["_status_label"].setProperty(
             "probe_key", f"excitation:{id(row['_status_label'])}"
         )

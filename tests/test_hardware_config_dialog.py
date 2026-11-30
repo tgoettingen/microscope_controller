@@ -87,6 +87,54 @@ class HardwareConfigDialogTests(unittest.TestCase):
         self.assertNotEqual(dialog.result(), QtWidgets.QDialog.DialogCode.Accepted)
         dialog.close()
 
+    def test_detector_setup_area_expands_with_resizable_dialog(self):
+        dialog = HardwareConfigDialog({"detector": []}, "profile.json")
+
+        detector_tab = dialog.tabs.widget(
+            next(
+                index
+                for index in range(dialog.tabs.count())
+                if dialog.tabs.tabText(index) == "Detectors"
+            )
+        )
+        detector_page = detector_tab.widget()
+
+        self.assertTrue(dialog.isSizeGripEnabled())
+        self.assertIs(
+            detector_page.layout().itemAt(1).widget(),
+            dialog.detector_container,
+        )
+        self.assertEqual(
+            dialog.detector_container.sizePolicy().verticalPolicy(),
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
+        dialog.close()
+
+    def test_long_detector_probe_result_does_not_widen_input_form(self):
+        dialog = HardwareConfigDialog(
+            {"detector": [{"type": "ComPort", "port": "COM7", "name": "sample"}]},
+            "profile.json",
+        )
+        row = dialog._detector_rows[0]
+        status = row["_status_label"]
+        width_before = dialog.minimumSizeHint().width()
+
+        dialog._show_probe_result(
+            "detector",
+            row["_test_button"],
+            status,
+            False,
+            "Connection failed: " + ("device response unavailable " * 30),
+        )
+
+        self.assertTrue(status.wordWrap())
+        self.assertEqual(
+            status.sizePolicy().horizontalPolicy(),
+            QtWidgets.QSizePolicy.Policy.Ignored,
+        )
+        self.assertLessEqual(dialog.minimumSizeHint().width(), width_before)
+        dialog.close()
+
 
 if __name__ == "__main__":
     unittest.main()

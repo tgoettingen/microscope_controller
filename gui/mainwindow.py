@@ -165,6 +165,7 @@ class MainWindow(QtWidgets.QMainWindow):
    stage_position_read_completed = QtCore.pyqtSignal(object)
    measurement_state_changed = QtCore.pyqtSignal(object)
    run_checkpoint_state_changed = QtCore.pyqtSignal(object)
+   hardware_config_build_completed = QtCore.pyqtSignal(str, object, object)
 
    def __init__(self, config_path: str = "config/default_devices.json"):
       super().__init__()
@@ -187,6 +188,7 @@ class MainWindow(QtWidgets.QMainWindow):
       # None => no filtering (show all); set[str] => show only these ids.
       self._selected_detectors_for_display: set[str] | None = None
       self._emergency_stop_latched = False
+      self._hardware_build_thread: threading.Thread | None = None
 
       self.orch_thread: threading.Thread | None = None
       self.orch: Orchestrator | None = None
@@ -323,6 +325,9 @@ class MainWindow(QtWidgets.QMainWindow):
       self._original_layout_state: object | None = None
       self._original_layout_geometry: object | None = None
       self._build_ui()
+      self.hardware_config_build_completed.connect(
+         self._on_hardware_config_build_completed
+      )
       self.stage_position_read_completed.connect(
          self._apply_stage_position_read
       )
@@ -6741,53 +6746,127 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception:
          pass
 
-      # Open/initialize all hardware now so a subsequent measurement starts
-      # immediately instead of building devices at run time.
-      try:
-         if self._build_devices_now():
-            self.statusBar().showMessage(f"Hardware config loaded and devices opened: {path}", 5000)
-            
-            # Reload Stage Control panel if it's visible
-            if (
-               (hasattr(self, 'stage_control_dock') and self.stage_control_dock.isVisible())
-               or (hasattr(self, 'z_position_dock') and self.z_position_dock.isVisible())
-            ):
-               try:
-                  logger.info("Reloading Stage Control panel after hardware config change")
-                  if hasattr(self, 'stage_control_tab') and self.stage_control_tab:
-                     self.stage_control_tab.set_stage(self.stage)
-                     self.stage_control_tab.set_focus(self.focus)
-                     self.stage_control_tab.set_config_path(self._config_path)
-               except Exception as e:
-                  logger.exception("Failed to reload Stage Control panel: %s", e)
-            
-            # Reload Stage Calibration panel if it's visible
-            if hasattr(self, 'stage_calibration_dock') and self.stage_calibration_dock.isVisible():
-               try:
-                  logger.info("Reloading Stage Calibration panel after hardware config change")
-                  if hasattr(self, 'stage_calibration_tab') and self.stage_calibration_tab:
-                     self.stage_calibration_tab.set_stage(self.stage)
-                     self.stage_calibration_tab.set_config_path(self._config_path)
-               except Exception as e:
-                  logger.exception("Failed to reload Stage Calibration panel: %s", e)
-            
-            # Reload Excitation Control panel if it's visible
-            if hasattr(self, 'excitation_control_dock') and self.excitation_control_dock.isVisible():
-               try:
-                  logger.info("Reloading Excitation Control panel after hardware config change")
-                  if hasattr(self, 'excitation_control_tab') and self.excitation_control_tab:
-                     self.excitation_control_tab.set_excitation_devices(self.excitation)
-               except Exception as e:
-                  logger.exception("Failed to reload Excitation Control panel: %s", e)
-            
-         else:
-            QtWidgets.QMessageBox.warning(
-               self, "Hardware Configuration",
-               f"Config loaded, but some hardware could not be opened.\nCheck connections, then retry.\n\n{path}",
-            )
-            self.statusBar().showMessage(f"Hardware config loaded (devices NOT opened): {path}", 6000)
-      except Exception:
-         logger.exception("Eager device build failed after loading config %s", path)
+      self._build_devices_in_background(path)
+
+   def _build_devices_in_background(self, path: str) -> None:
+      """Construct hardware away from the GUI thread to keep the window responsive."""
+      if self._hardware_build_thread is not None and self._hardware_build_thread.is_alive():
+         self.statusBar().showMessage("A hardware connection is already in progress.", 5000)
+         return
+
+      self.statusBar().showMessage(f"Connecting hardware from {path}…")
+
+      def build() -> None:
+         try:
+            bundle = self.device_session.build(path)
+            self._set_comport_mode_for_all(bundle.detectors)
+            self.hardware_config_build_completed.emit(path, bundle, None)
+         except Exception as exc:
+            cleanup_errors = self.device_session.release()
+            if cleanup_errors:
+               logger.error(
+                  "Device cleanup after configuration build failure was incomplete: %s",
+                  cleanup_errors,
+               )
+            self.hardware_config_build_completed.emit(path, None, exc)
+
+      self._hardware_build_thread = threading.Thread(
+         target=build,
+         name="hardware-config-build",
+         daemon=True,
+      )
+      self._hardware_build_thread.start()
+
+   @QtCore.pyqtSlot(str, object, object)
+   def _on_hardware_config_build_completed(self, path: str, bundle, error) -> None:
+      self._hardware_build_thread = None
+      if error is not None:
+         self.devices_built = False
+         self.devices_released = not self.device_session.has_devices
+         logger.error(
+            "Could not build devices from hardware config %s: %s", path, error,
+            exc_info=(type(error), error, error.__traceback__),
+         )
+         QtWidgets.QMessageBox.warning(
+            self, "Hardware Configuration",
+            f"Profile saved, but some devices could not be opened:\n{error}\n\n{path}",
+         )
+         self.statusBar().showMessage(
+            f"Hardware config loaded (devices NOT opened): {path}", 10000
+         )
+         return
+
+      (
+         self.cam,
+         self.stage,
+         self.focus,
+         self.light,
+         self.fw,
+         self.det,
+         self.excitation,
+      ) = bundle.as_factory_result()
+      self._connect_detector_errors(self.det)
+      self.devices_built = True
+      self.devices_released = False
+
+      detector_ids = self._detector_ids_for_devices(self.det)
+      if detector_ids and hasattr(self, "multi_tab"):
+         try:
+            self.multi_tab.set_available_detectors(detector_ids)
+            if hasattr(self.multi_tab, "set_selected_detectors"):
+               self.multi_tab.set_selected_detectors(list(detector_ids))
+         except Exception:
+            logger.exception("Could not refresh detector choices after hardware activation")
+      if hasattr(self, "live_tab") and detector_ids:
+         for detector_id in detector_ids:
+            try:
+               self.live_tab.register_detector(detector_id)
+            except Exception:
+               logger.exception(
+                  "Could not register detector %s after hardware activation",
+                  detector_id,
+               )
+
+      self.statusBar().showMessage(
+         f"Hardware config loaded and devices opened: {path}", 5000
+      )
+      self._reload_hardware_panels()
+
+   def _reload_hardware_panels(self) -> None:
+      """Refresh visible hardware panels after a successful profile switch."""
+      if (
+         (hasattr(self, "stage_control_dock") and self.stage_control_dock.isVisible())
+         or (hasattr(self, "z_position_dock") and self.z_position_dock.isVisible())
+      ) and hasattr(self, "stage_control_tab") and self.stage_control_tab:
+         try:
+            self.stage_control_tab.set_stage(self.stage)
+            self.stage_control_tab.set_focus(self.focus)
+            self.stage_control_tab.set_config_path(self._config_path)
+         except Exception:
+            logger.exception("Could not reload Stage Control panel")
+
+      if (
+         hasattr(self, "stage_calibration_dock")
+         and self.stage_calibration_dock.isVisible()
+         and hasattr(self, "stage_calibration_tab")
+         and self.stage_calibration_tab
+      ):
+         try:
+            self.stage_calibration_tab.set_stage(self.stage)
+            self.stage_calibration_tab.set_config_path(self._config_path)
+         except Exception:
+            logger.exception("Could not reload Stage Calibration panel")
+
+      if (
+         hasattr(self, "excitation_control_dock")
+         and self.excitation_control_dock.isVisible()
+         and hasattr(self, "excitation_control_tab")
+         and self.excitation_control_tab
+      ):
+         try:
+            self.excitation_control_tab.set_excitation_devices(self.excitation)
+         except Exception:
+            logger.exception("Could not reload Excitation Control panel")
 
    def load_full_experiment(self):
       try:
