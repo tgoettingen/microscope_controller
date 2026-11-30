@@ -32,6 +32,19 @@ class ExcitationPwmTests(unittest.TestCase):
         self.assertEqual(device.get_pwm_settings(), (1200, 25))
         self.assertTrue(device.is_on())
 
+    def test_device_sends_fractional_pwm_duty_without_truncating(self):
+        device = ExcitationDevice("test", channel=3)
+        link = Mock()
+        link.is_open = True
+        device._link = link
+        device.connected = True
+
+        device.set_pwm(1000, 0.1)
+
+        link.send.assert_called_once_with("PWM 3 1000 0.1")
+        self.assertEqual(device.get_pwm_settings(), (1000, 0.1))
+        self.assertTrue(device.is_on())
+
     def test_invalid_pwm_values_are_rejected(self):
         device = SimulatedExcitationDevice()
 
@@ -68,6 +81,19 @@ class ExcitationPwmTests(unittest.TestCase):
 
         self.assertEqual(device.get_pwm_settings(), (1500, 20))
         self.assertEqual(panel.device_state_label.text(), "PWM 20% @ 1500 Hz")
+        panel.close()
+
+    def test_control_panel_accepts_and_applies_point_one_percent_pwm(self):
+        device = SimulatedExcitationDevice("test")
+        panel = ExcitationControlTab([device])
+        panel.pwm_frequency_spin.setValue(1000)
+        panel.pwm_duty_spin.setValue(0.1)
+
+        panel._apply_pwm()
+
+        self.assertEqual(panel.pwm_duty_slider.value(), 1)
+        self.assertEqual(device.get_pwm_settings(), (1000, 0.1))
+        self.assertEqual(panel.device_state_label.text(), "PWM 0.1% @ 1000 Hz")
         panel.close()
 
     def test_multi_axis_pwm_sequence_applies_each_duty(self):

@@ -2053,7 +2053,10 @@ class MainWindow(QtWidgets.QMainWindow):
          return None
 
       try:
-         cam = WebcamCamera(index=0)
+         if isinstance(self.cam, WebcamCamera):
+            cam = self.cam
+         else:
+            cam = WebcamCamera(index=0)
          cam.connect()
       except Exception as exc:
          QtWidgets.QMessageBox.warning(self, "Webcam", f"Could not start webcam.\n\nError: {exc}")
@@ -2100,11 +2103,17 @@ class MainWindow(QtWidgets.QMainWindow):
          pass
       cam = self._ensure_webcam()
       if cam is None:
+         self.camctl_tab.set_exposure_status(
+            False, "Could not open the selected camera; exposure was not changed."
+         )
          return
       try:
-         cam.set_exposure(float(ms))
-      except Exception:
-         pass
+         success, message = cam.set_exposure(float(ms))
+      except Exception as exc:
+         logger.exception("Could not set camera exposure")
+         self.camctl_tab.set_exposure_status(False, f"Could not set exposure: {exc}")
+         return
+      self.camctl_tab.set_exposure_status(success, message)
 
    def _on_multiview_enabled_changed(self, enabled: bool) -> None:
       try:
@@ -2187,6 +2196,11 @@ class MainWindow(QtWidgets.QMainWindow):
       if self._webcam_timer is None:
          self._webcam_timer = QtCore.QTimer(self)
          self._webcam_timer.timeout.connect(self._on_webcam_timer)
+      target_fps = 10.0 if fps is None else float(fps)
+      if target_fps <= 0:
+         raise ValueError("Camera preview frame rate must be greater than zero.")
+      self._webcam_timer.setInterval(max(1, round(1000.0 / target_fps)))
+      self._webcam_timer.start()
 
    def _start_stage_position_timer(self) -> None:
       """Start the stage position update timer (500ms interval).
@@ -2300,7 +2314,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
          self._webcam_live = True
          self._show_camera_view()
-         self._start_webcam_timer()
+         self._start_webcam_timer(float(self.camctl_tab.fps_spin.value()))
       else:
          self._webcam_live = False
          self._stop_webcam_timer()
@@ -6530,6 +6544,17 @@ class MainWindow(QtWidgets.QMainWindow):
          except Exception:
             pass
          return False
+
+      webcam = self._webcam
+      if webcam is not None and webcam is not self.cam:
+         try:
+            disconnect = getattr(webcam, "disconnect", None)
+            if callable(disconnect):
+               disconnect()
+         except Exception:
+            logger.exception("Could not release the active webcam preview")
+            return False
+      self._webcam = None
 
       if not self.device_session.has_devices:
          self.cam = None

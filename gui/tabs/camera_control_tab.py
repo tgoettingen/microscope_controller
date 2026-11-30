@@ -34,6 +34,12 @@ class CameraControlTab(QtWidgets.QWidget):
 
         form.addRow("Exposure", self.exposure_spin)
         form.addRow("Frame rate", self.fps_spin)
+        self.exposure_status_label = QtWidgets.QLabel(
+            "Exposure support depends on the selected camera."
+        )
+        self.exposure_status_label.setWordWrap(True)
+        self.exposure_status_label.setStyleSheet("color: #666;")
+        form.addRow("Exposure status", self.exposure_status_label)
         layout.addLayout(form)
 
         btns = QtWidgets.QHBoxLayout()
@@ -49,6 +55,11 @@ class CameraControlTab(QtWidgets.QWidget):
         self.fps_spin.valueChanged.connect(lambda v: self.frame_rate_changed.emit(float(v)))
         self.snapshot_btn.clicked.connect(self.snapshot_requested.emit)
         self.live_btn.toggled.connect(self._on_live_toggled)
+
+    def set_exposure_status(self, success: bool | None, message: str) -> None:
+        self.exposure_status_label.setText(message)
+        color = "#18753c" if success is True else "#b00020" if success is False else "#666"
+        self.exposure_status_label.setStyleSheet(f"color: {color};")
 
     def _on_live_toggled(self, checked: bool) -> None:
         self.live_btn.setText("Stop" if checked else "Live")

@@ -108,6 +108,23 @@ class DeviceRegistryTests(unittest.TestCase):
         self.assertEqual(camera.config["endpoint"], "usb:1")
         self.assertEqual(camera.config["pixel_format"], "Mono16")
 
+    def test_factory_builds_selected_webcam_index(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "devices.json"
+            path.write_text(json.dumps({
+                "camera": {
+                    "type": "WebcamCamera",
+                    "device_id": "usb-camera-id",
+                },
+            }), encoding="utf-8")
+
+            camera, *_ = build_devices(str(path))
+
+        self.assertEqual(type(camera).__name__, "WebcamCamera")
+        self.assertEqual(camera.index, 0)
+        self.assertEqual(camera.device_id, "usb-camera-id")
+        camera.disconnect()
+
     def test_factory_validates_registered_fields_before_building(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "devices.json"

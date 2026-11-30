@@ -419,6 +419,13 @@ def _build_devices(config_path, resources):
     registered, camera = build_registered_device("camera", camera_cfg)
     if registered:
         pass
+    elif camera_cfg.get("type") == "WebcamCamera":
+        from devices.webcam_camera import WebcamCamera
+
+        camera = WebcamCamera(
+            index=int(camera_cfg.get("index", 0)),
+            device_id=camera_cfg.get("device_id"),
+        )
     elif camera_cfg.get("type") == "simulated":
         camera = SimulatedCamera()
     else:

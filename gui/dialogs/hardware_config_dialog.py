@@ -10,6 +10,12 @@ from PyQt6.QtCore import QRunnable, QThreadPool, pyqtSignal, QObject
 from core.config_validation import validate_device_config
 from core.device_registry import DeviceField, get_device_type, registered_device_types
 from core.hardware_probe import test_device_connection
+from devices.camera_discovery import CameraInfo, enumerate_cameras
+
+
+CAMERA_INDEX_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 1
+CAMERA_DEVICE_ID_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 2
+CAMERA_NAME_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 3
 
 
 class _ProbeSignals(QObject):
@@ -424,13 +430,36 @@ class HardwareConfigDialog(QtWidgets.QDialog):
     def _build_simulated_page(self, key: str, title: str, description: str) -> None:
         page, form = self._page(title, description)
         block = self._original.get(key, {})
+        device_type = block.get("type", "simulated")
         fields: dict[str, Any] = {
-            "type": self._device_type_combo(
-                key, ["simulated"],
-                block.get("type", "simulated"),
+            "type": (
+                self._camera_type_combo(block)
+                if key == "camera"
+                else self._device_type_combo(key, ["simulated"], device_type)
             )
         }
         form.addRow(f"{title} type:", fields["type"])
+        if key == "camera":
+            refresh_row = QtWidgets.QWidget()
+            refresh_layout = QtWidgets.QHBoxLayout(refresh_row)
+            refresh_layout.setContentsMargins(0, 0, 0, 0)
+            fields["_refresh_button"] = QtWidgets.QPushButton("Refresh cameras")
+            fields["_camera_list_status"] = QtWidgets.QLabel()
+            refresh_layout.addWidget(fields["_refresh_button"])
+            refresh_layout.addWidget(fields["_camera_list_status"], 1)
+            form.addRow("Available cameras:", refresh_row)
+            fields["_camera_list_status"].setText(
+                f"Could not list cameras: {self._camera_discovery_error}"
+                if self._camera_discovery_error
+                else (
+                    f"{self._camera_discovery_count} camera"
+                    f"{'s' if self._camera_discovery_count != 1 else ''} detected"
+                )
+            )
+            fields["_refresh_button"].clicked.connect(
+                lambda _checked=False, controls=fields:
+                self._refresh_camera_choices(controls)
+            )
         if key == "light":
             fields["scale"] = self._number(1.0)
             fields["offset"] = self._number(0.0)
@@ -445,10 +474,7 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         }
         self.fields[key] = fields
         selected_type = self._selected_device_type(fields["type"])
-        self._show_registered_fields(
-            fields["_custom_fields"].get(selected_type, {}),
-            form, selected_type != "simulated",
-        )
+        self._update_custom_form_fields(fields, selected_type)
         fields["type"].currentIndexChanged.connect(
             lambda _index, controls=fields: self._update_custom_form_fields(
                 controls, self._selected_device_type(controls["type"])
@@ -463,13 +489,164 @@ class HardwareConfigDialog(QtWidgets.QDialog):
             device_type != "simulated",
         )
 
+    def _camera_type_combo(self, config: dict[str, Any]) -> QtWidgets.QComboBox:
+        combo = QtWidgets.QComboBox()
+        combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(32)
+        combo.addItem("Simulated camera", "simulated")
+        try:
+            cameras = enumerate_cameras()
+            self._camera_discovery_error = None
+            self._camera_discovery_count = len(cameras)
+        except Exception as exc:
+            cameras = ()
+            self._camera_discovery_error = str(exc)
+            self._camera_discovery_count = 0
+        for camera in cameras:
+            combo.addItem(camera.label, "WebcamCamera")
+            item_index = combo.count() - 1
+            combo.setItemData(
+                item_index, camera.label, QtCore.Qt.ItemDataRole.ToolTipRole
+            )
+            combo.setItemData(item_index, camera.index, CAMERA_INDEX_ROLE)
+            combo.setItemData(item_index, camera.device_id, CAMERA_DEVICE_ID_ROLE)
+            combo.setItemData(item_index, camera.description, CAMERA_NAME_ROLE)
+        for registration in registered_device_types("camera"):
+            combo.addItem(registration.label, registration.device_type)
+            if registration.description:
+                combo.setItemData(
+                    combo.count() - 1,
+                    registration.description,
+                    QtCore.Qt.ItemDataRole.ToolTipRole,
+                )
+
+        selected_index = -1
+        if config.get("type") == "WebcamCamera":
+            saved_device_id = config.get("device_id")
+            if saved_device_id:
+                for index in range(combo.count()):
+                    if combo.itemData(index, CAMERA_DEVICE_ID_ROLE) == saved_device_id:
+                        selected_index = index
+                        break
+            if selected_index < 0 and not saved_device_id:
+                saved_index = config.get("index")
+                if isinstance(saved_index, int):
+                    for index in range(combo.count()):
+                        if (
+                            combo.itemData(index) == "WebcamCamera"
+                            and combo.itemData(index, CAMERA_INDEX_ROLE) == saved_index
+                        ):
+                            selected_index = index
+                            break
+            if selected_index < 0:
+                name = config.get("camera_name") or "Previously selected camera"
+                combo.addItem(f"{name} (not currently detected)", "WebcamCamera")
+                selected_index = combo.count() - 1
+                combo.setItemData(selected_index, int(config.get("index", 0)), CAMERA_INDEX_ROLE)
+                combo.setItemData(selected_index, saved_device_id or "", CAMERA_DEVICE_ID_ROLE)
+                combo.setItemData(selected_index, name, CAMERA_NAME_ROLE)
+                item = combo.model().item(selected_index)
+                if item is not None:
+                    item.setEnabled(False)
+        elif config.get("type") not in (None, "simulated"):
+            selected_index = combo.findData(config.get("type"))
+            if selected_index < 0:
+                combo.addItem(str(config["type"]), str(config["type"]))
+                selected_index = combo.count() - 1
+
+        combo.setCurrentIndex(selected_index if selected_index >= 0 else 0)
+        return combo
+
+    def _refresh_camera_choices(self, fields: dict[str, Any]) -> None:
+        combo = fields["type"]
+        combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        combo.setMinimumContentsLength(32)
+        current_type = self._selected_device_type(combo)
+        current_config = {
+            "type": current_type,
+            "index": combo.currentData(CAMERA_INDEX_ROLE),
+            "device_id": combo.currentData(CAMERA_DEVICE_ID_ROLE),
+            "camera_name": combo.currentData(CAMERA_NAME_ROLE),
+        }
+        if current_type != "WebcamCamera":
+            current_config = {"type": current_type}
+        try:
+            cameras = enumerate_cameras()
+        except Exception as exc:
+            fields["_camera_list_status"].setText(f"Could not list cameras: {exc}")
+            return
+
+        self._replace_camera_options(combo, cameras, current_config)
+        self._camera_discovery_count = len(cameras)
+        fields["_camera_list_status"].setText(
+            f"{len(cameras)} camera{'s' if len(cameras) != 1 else ''} detected"
+        )
+        self._refresh_hardware_summary()
+
+    def _replace_camera_options(
+        self,
+        combo: QtWidgets.QComboBox,
+        cameras: tuple[CameraInfo, ...],
+        config: dict[str, Any],
+    ) -> None:
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("Simulated camera", "simulated")
+            for camera in cameras:
+                combo.addItem(camera.label, "WebcamCamera")
+                item_index = combo.count() - 1
+                combo.setItemData(
+                    item_index, camera.label, QtCore.Qt.ItemDataRole.ToolTipRole
+                )
+                combo.setItemData(item_index, camera.index, CAMERA_INDEX_ROLE)
+                combo.setItemData(item_index, camera.device_id, CAMERA_DEVICE_ID_ROLE)
+                combo.setItemData(item_index, camera.description, CAMERA_NAME_ROLE)
+            for registration in registered_device_types("camera"):
+                combo.addItem(registration.label, registration.device_type)
+            target_index = -1
+            if config.get("type") == "WebcamCamera":
+                for index in range(combo.count()):
+                    if (
+                        combo.itemData(index, CAMERA_DEVICE_ID_ROLE)
+                        and combo.itemData(index, CAMERA_DEVICE_ID_ROLE)
+                        == config.get("device_id")
+                    ) or (
+                        not config.get("device_id")
+                        and combo.itemData(index) == "WebcamCamera"
+                        and combo.itemData(index, CAMERA_INDEX_ROLE) == config.get("index")
+                    ):
+                        target_index = index
+                        break
+                if target_index < 0:
+                    name = config.get("camera_name") or "Previously selected camera"
+                    combo.addItem(f"{name} (not currently detected)", "WebcamCamera")
+                    target_index = combo.count() - 1
+                    combo.setItemData(target_index, config.get("index", 0), CAMERA_INDEX_ROLE)
+                    combo.setItemData(target_index, config.get("device_id") or "", CAMERA_DEVICE_ID_ROLE)
+                    combo.setItemData(target_index, name, CAMERA_NAME_ROLE)
+                    item = combo.model().item(target_index)
+                    if item is not None:
+                        item.setEnabled(False)
+            elif config.get("type") not in (None, "simulated"):
+                target_index = combo.findData(config.get("type"))
+                if target_index < 0:
+                    combo.addItem(str(config["type"]), str(config["type"]))
+                    target_index = combo.count() - 1
+            combo.setCurrentIndex(target_index if target_index >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
     def _build_camera_tab(self) -> None:
         self._build_simulated_page(
             "camera", "Camera",
-            "Choose and configure the camera device."
-            if registered_device_types("camera")
-            else "Only the simulated camera is currently available in the device factory. "
-            "Camera-specific controls are configured in the Camera Control panel.",
+            "Choose a detected camera by its device name and hardware details. "
+            "The selected device is identified by its camera ID, not by a manually "
+            "entered index. Use Refresh cameras after connecting a new camera.",
         )
 
     def _build_light_tab(self) -> None:
@@ -577,7 +754,10 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                 )
                 if role in self._dirty_roles:
                     added = "changes pending save"
-                entries.append(f"{label}: {self._device_label(role, device_type)} ({added})")
+                entries.append(
+                    f"{config.get('camera_name', label) if role == 'camera' else label}: "
+                    f"{self._device_label(role, device_type)} ({added})"
+                )
         for index, config in enumerate(self._sections_from_rows("detector")):
             device_type = str(config.get("type", "simulated"))
             if device_type != "simulated":
@@ -705,6 +885,14 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                 }
         else:
             result = {"type": device_type}
+        if role == "camera" and device_type == "WebcamCamera":
+            combo = fields["type"]
+            camera_index = combo.currentData(CAMERA_INDEX_ROLE)
+            device_id = combo.currentData(CAMERA_DEVICE_ID_ROLE) or None
+            result["device_id"] = device_id
+            result["camera_name"] = combo.currentData(CAMERA_NAME_ROLE) or combo.currentText()
+            if not device_id:
+                result["index"] = int(camera_index if camera_index is not None else 0)
         if device_type in fields.get("_custom_fields", {}):
             result.update(self._read_registered_fields(
                 fields["_custom_fields"][device_type], validate_required=False
@@ -1246,6 +1434,20 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         for key in ("camera", "filter_wheel"):
             block = deepcopy(self._original.get(key, {}))
             block["type"] = self._selected_device_type(self.fields[key]["type"])
+            if key == "camera" and block["type"] == "WebcamCamera":
+                camera = self._section_from_widgets("camera")
+                block["device_id"] = camera["device_id"]
+                block["camera_name"] = camera["camera_name"]
+                if "index" in camera:
+                    block["index"] = camera["index"]
+                else:
+                    block.pop("index", None)
+            elif (
+                key == "camera"
+                and self._original.get("camera", {}).get("type") == "WebcamCamera"
+            ):
+                for webcam_setting in ("index", "device_id", "camera_name"):
+                    block.pop(webcam_setting, None)
             if block["type"] in self.fields[key]["_custom_fields"]:
                 block.update(self._read_registered_fields(
                     self.fields[key]["_custom_fields"][block["type"]]

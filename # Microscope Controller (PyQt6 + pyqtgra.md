@@ -26,10 +26,16 @@ The profile summary lists selected physical devices and whether each is already
 in the profile or pending save. Connection tests are temporary and do not leave
 the probe session connected.
 
-The camera, focus, light source, and filter wheel currently have simulated
-drivers only; selecting a real device for these components requires adding a
-hardware driver to the application first. Existing profiles can still be
-loaded with **File → Load Hardware Config…**.
+The camera tab supports the simulated camera and OpenCV webcam capture. Choose
+directly from the detected cameras; entries include the device name, USB
+vendor/product ID, device/instance ID, and maximum resolution when available.
+This helps distinguish identical cameras. The selected device ID is saved and
+resolved when the profile is connected; use **Refresh cameras** after attaching
+a camera and **Test connection** to verify it.
+Focus, light source, and filter wheel currently have simulated drivers only;
+selecting a real device for those components requires adding a hardware driver
+to the application first. Existing profiles can still be loaded with
+**File → Load Hardware Config…**.
 
 ### Adding a device driver
 

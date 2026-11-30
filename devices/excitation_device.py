@@ -6,6 +6,7 @@ for synchronized excitation control.
 """
 
 import logging
+import math
 from typing import Dict, Any, Optional
 import queue
 import threading
@@ -53,7 +54,7 @@ class ExcitationDevice(ExcitationSource):
         self._current_channel = channel
         self._is_on = False
         self._pwm_frequency_hz: int | None = None
-        self._pwm_duty_percent: int | None = None
+        self._pwm_duty_percent: float | None = None
         
         # Thread-safe state
         self._lock = threading.Lock()
@@ -184,20 +185,20 @@ class ExcitationDevice(ExcitationSource):
             
             self._set_channel_safe(channel)
 
-    def set_pwm(self, frequency_hz: int, duty_percent: int) -> None:
+    def set_pwm(self, frequency_hz: int, duty_percent: float) -> None:
         """Set the selected output to software PWM with the requested duty cycle."""
         frequency_hz = int(frequency_hz)
-        duty_percent = int(duty_percent)
+        duty_percent = float(duty_percent)
         if not 1 <= frequency_hz <= 5000:
             raise ValueError("PWM frequency must be between 1 and 5000 Hz")
-        if not 0 <= duty_percent <= 100:
+        if not math.isfinite(duty_percent) or not 0 <= duty_percent <= 100:
             raise ValueError("PWM duty cycle must be between 0 and 100 percent")
 
         with self._lock:
             if not self.connected:
                 self.connect()
             self._send_command(
-                f"PWM {self._current_channel} {frequency_hz} {duty_percent}"
+                f"PWM {self._current_channel} {frequency_hz} {duty_percent:g}"
             )
             self._pwm_frequency_hz = frequency_hz
             self._pwm_duty_percent = duty_percent
@@ -208,7 +209,7 @@ class ExcitationDevice(ExcitationSource):
         try:
             if self._pwm_frequency_hz is not None and self._pwm_duty_percent is not None:
                 self._send_command(
-                    f"PWM {channel} {self._pwm_frequency_hz} {self._pwm_duty_percent}"
+                    f"PWM {channel} {self._pwm_frequency_hz} {self._pwm_duty_percent:g}"
                 )
             else:
                 self._send_command(f"SET {channel} {1 if self._is_on else 0}")
@@ -250,7 +251,7 @@ class ExcitationDevice(ExcitationSource):
         with self._lock:
             return self._is_on
 
-    def get_pwm_settings(self) -> tuple[int, int] | None:
+    def get_pwm_settings(self) -> tuple[int, float] | None:
         with self._lock:
             if self._pwm_frequency_hz is None or self._pwm_duty_percent is None:
                 return None
@@ -279,7 +280,7 @@ class SimulatedExcitationDevice(ExcitationSource):
         self._current_channel = 0
         self._is_on = False
         self._pwm_frequency_hz: int | None = None
-        self._pwm_duty_percent: int | None = None
+        self._pwm_duty_percent: float | None = None
         self._channels = ["LED1", "LED_R", "LED_G", "LED_B", "TTL0", "TTL1", "TTL2", "TTL3"]
     
     def connect(self) -> None:
@@ -355,12 +356,12 @@ class SimulatedExcitationDevice(ExcitationSource):
         """Get current channel."""
         return self._current_channel
 
-    def set_pwm(self, frequency_hz: int, duty_percent: int) -> None:
+    def set_pwm(self, frequency_hz: int, duty_percent: float) -> None:
         frequency_hz = int(frequency_hz)
-        duty_percent = int(duty_percent)
+        duty_percent = float(duty_percent)
         if not 1 <= frequency_hz <= 5000:
             raise ValueError("PWM frequency must be between 1 and 5000 Hz")
-        if not 0 <= duty_percent <= 100:
+        if not math.isfinite(duty_percent) or not 0 <= duty_percent <= 100:
             raise ValueError("PWM duty cycle must be between 0 and 100 percent")
         if not self.connected:
             self.connect()
@@ -368,7 +369,7 @@ class SimulatedExcitationDevice(ExcitationSource):
         self._pwm_duty_percent = duty_percent
         self._is_on = duty_percent > 0
 
-    def get_pwm_settings(self) -> tuple[int, int] | None:
+    def get_pwm_settings(self) -> tuple[int, float] | None:
         if self._pwm_frequency_hz is None or self._pwm_duty_percent is None:
             return None
         return self._pwm_frequency_hz, self._pwm_duty_percent

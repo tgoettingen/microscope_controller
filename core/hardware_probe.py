@@ -21,6 +21,8 @@ def test_device_connection(role: str, config: dict[str, Any]) -> str:
 
     if role == "stage" and device_type == "StandaStageXY":
         return _probe_standa_stage(config)
+    if role == "camera" and device_type == "WebcamCamera":
+        return _probe_webcam(config)
     if role == "detector" and device_type in {
         "ComPort", "comport", "voltage_comport", "serial_voltage",
     }:
@@ -30,6 +32,21 @@ def test_device_connection(role: str, config: dict[str, Any]) -> str:
     if role == "excitation" and device_type == "ExcitationDevice":
         return _probe_excitation(config)
     raise ValueError(f"No connection test is available for {role} device {device_type!r}.")
+
+
+def _probe_webcam(config: dict[str, Any]) -> str:
+    from devices.webcam_camera import WebcamCamera
+
+    camera = WebcamCamera(
+        index=int(config.get("index", 0)),
+        device_id=config.get("device_id"),
+    )
+    try:
+        image = camera.snap()
+        height, width = image.shape[:2]
+        return f"{config.get('camera_name') or 'Camera'} responded with a {width}x{height} frame."
+    finally:
+        camera.disconnect()
 
 
 def _probe_registered_device(device: Any) -> str:

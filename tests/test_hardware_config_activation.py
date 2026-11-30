@@ -6,12 +6,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6 import QtCore, QtWidgets
 
-from core.factory import load_config
+from core.factory import load_config, save_config
 from gui.mainwindow import MainWindow
 
 
@@ -64,6 +65,67 @@ class HardwareConfigActivationTests(unittest.TestCase):
                 if worker is not None:
                     worker.join(timeout=3)
                 self.app.processEvents()
+                if window.device_session.has_devices:
+                    window._release_current_devices()
+                window.hide()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_camera_preview_uses_the_profiled_webcam_identity(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile = str(Path(temp_dir) / "webcam.json")
+            config = load_config(profile)
+            config["camera"] = {
+                "type": "WebcamCamera",
+                "device_id": "selected-webcam-id",
+                "camera_name": "Selected Webcam",
+            }
+            save_config(config, profile)
+            window = MainWindow(profile)
+            try:
+                with patch("devices.webcam_camera.WebcamCamera.connect") as connect:
+                    camera = window._ensure_webcam()
+
+                self.assertIs(camera, window.cam)
+                self.assertEqual(camera.device_id, "selected-webcam-id")
+                connect.assert_called_once_with()
+            finally:
+                if window.device_session.has_devices:
+                    window._release_current_devices()
+                window.hide()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_live_camera_toggle_starts_timer_and_pushes_frames(self):
+        class FakeCamera:
+            def snap(self):
+                return "new camera frame"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            profile = str(Path(temp_dir) / "simulated.json")
+            load_config(profile)
+            window = MainWindow(profile)
+            camera = FakeCamera()
+            pushed_frames = []
+            try:
+                window._ensure_webcam = lambda: camera
+                window._push_camera_frame_to_ui = pushed_frames.append
+                window.camctl_tab.fps_spin.setValue(100.0)
+
+                window._on_camera_live_toggled(True)
+
+                self.assertTrue(window._webcam_live)
+                self.assertTrue(window._webcam_timer.isActive())
+                self.assertEqual(window._webcam_timer.interval(), 10)
+
+                deadline = time.monotonic() + 1
+                while not pushed_frames and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.005)
+
+                self.assertEqual(pushed_frames, ["new camera frame"])
+            finally:
+                window._on_camera_live_toggled(False)
                 if window.device_session.has_devices:
                     window._release_current_devices()
                 window.hide()

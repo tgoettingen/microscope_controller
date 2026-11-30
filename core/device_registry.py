@@ -16,7 +16,7 @@ _DEVICE_ROLES = {
 _BUILTIN_TYPES = {
     "stage": {"simulated", "StandaStageXY"},
     "focus": {"simulated"},
-    "camera": {"simulated"},
+    "camera": {"simulated", "WebcamCamera"},
     "light": {"simulated"},
     "filter_wheel": {"simulated"},
     "detector": {

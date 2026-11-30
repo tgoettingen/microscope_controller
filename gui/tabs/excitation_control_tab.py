@@ -76,15 +76,19 @@ class ExcitationControlTab(QtWidgets.QWidget):
         pwm_layout.addWidget(self.pwm_frequency_spin)
         pwm_layout.addWidget(QtWidgets.QLabel("Duty:"))
         self.pwm_duty_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.pwm_duty_slider.setRange(0, 100)
+        self.pwm_duty_slider.setRange(0, 1000)
         self.pwm_duty_slider.setValue(50)
-        self.pwm_duty_slider.setToolTip("PWM duty cycle; lower percentages reduce average output power")
+        self.pwm_duty_slider.setToolTip(
+            "PWM duty cycle in 0.1% steps; lower percentages reduce average output power"
+        )
         pwm_layout.addWidget(self.pwm_duty_slider, 1)
-        self.pwm_duty_spin = QtWidgets.QSpinBox()
+        self.pwm_duty_spin = QtWidgets.QDoubleSpinBox()
         self.pwm_duty_spin.setButtonSymbols(
             QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons
         )
         self.pwm_duty_spin.setRange(0, 100)
+        self.pwm_duty_spin.setDecimals(1)
+        self.pwm_duty_spin.setSingleStep(0.1)
         self.pwm_duty_spin.setSuffix("%")
         self.pwm_duty_spin.setValue(50)
         self.pwm_duty_spin.setMaximumWidth(70)
@@ -124,8 +128,12 @@ class ExcitationControlTab(QtWidgets.QWidget):
         self.off_btn.clicked.connect(self._turn_off)
         self.all_off_btn.clicked.connect(self._turn_all_off)
         self.pwm_btn.clicked.connect(self._apply_pwm)
-        self.pwm_duty_slider.valueChanged.connect(self.pwm_duty_spin.setValue)
-        self.pwm_duty_spin.valueChanged.connect(self.pwm_duty_slider.setValue)
+        self.pwm_duty_slider.valueChanged.connect(
+            lambda value: self.pwm_duty_spin.setValue(value / 10.0)
+        )
+        self.pwm_duty_spin.valueChanged.connect(
+            lambda value: self.pwm_duty_slider.setValue(round(value * 10.0))
+        )
         self.refresh_btn.clicked.connect(self._refresh_status)
         self.device_combo.currentIndexChanged.connect(self._on_device_selected)
         self.channel_combo.currentIndexChanged.connect(self._on_channel_changed)
@@ -249,7 +257,10 @@ class ExcitationControlTab(QtWidgets.QWidget):
                 )
                 if pwm_settings is not None:
                     frequency_hz, duty_percent = pwm_settings
-                    self.device_state_label.setText(f"PWM {duty_percent}% @ {frequency_hz} Hz")
+                    duty_text = f"{duty_percent:g}"
+                    self.device_state_label.setText(
+                        f"PWM {duty_text}% @ {frequency_hz} Hz"
+                    )
                 else:
                     self.device_state_label.setText("ON" if is_on else "OFF")
                 self.device_state_label.setStyleSheet(

@@ -57,6 +57,16 @@ class DeviceConfigValidationTests(unittest.TestCase):
             }
         )
 
+    def test_accepts_camera_identity_and_rejects_invalid_legacy_index(self):
+        validate_device_config({
+            "camera": {"type": "WebcamCamera", "device_id": "usb-camera-id"}
+        })
+        validate_device_config({"camera": {"type": "WebcamCamera", "index": 2}})
+
+        with self.assertRaises(ConfigurationValidationError) as raised:
+            validate_device_config({"camera": {"type": "WebcamCamera", "index": -1}})
+        self.assertIn("camera.index must be a non-negative integer", str(raised.exception))
+
     def test_reports_invalid_scaling_and_reversed_ranges(self):
         with self.assertRaises(ConfigurationValidationError) as raised:
             validate_device_config(

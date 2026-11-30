@@ -42,6 +42,14 @@ def _validate_device_block(name: str, block: Any, errors: list[str]) -> None:
     device_type = block.get("type")
     if not isinstance(device_type, str) or not device_type.strip():
         errors.append(f"{name}.type must be a non-empty string")
+    elif name == "camera" and device_type == "WebcamCamera":
+        index = block.get("index", 0)
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            errors.append(f"{name}.index must be a non-negative integer")
+        for key in ("device_id", "camera_name"):
+            value = block.get(key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                errors.append(f"{name}.{key} must be non-empty text or null")
 
     for key, value in block.items():
         if key in {"scaling", "range"}:

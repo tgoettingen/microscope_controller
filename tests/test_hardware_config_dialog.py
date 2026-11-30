@@ -1,11 +1,17 @@
 import os
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6 import QtWidgets
 
-from gui.dialogs.hardware_config_dialog import HardwareConfigDialog
+from gui.dialogs.hardware_config_dialog import (
+    CAMERA_DEVICE_ID_ROLE,
+    CAMERA_INDEX_ROLE,
+    HardwareConfigDialog,
+)
+from devices.camera_discovery import CameraInfo
 
 
 class HardwareConfigDialogTests(unittest.TestCase):
@@ -48,6 +54,97 @@ class HardwareConfigDialogTests(unittest.TestCase):
         self.assertEqual(result["detector"][0]["frame_header"], "ABCD")
         self.assertEqual(result["excitation"][0]["port"], "COM8")
         self.assertEqual(result["excitation"][0]["channel"], 2)
+        dialog.close()
+
+    def test_camera_dropdown_lists_and_distinguishes_detected_cameras(self):
+        cameras = (
+            CameraInfo(
+                0, "USB Webcam", "usb#vid_1234&pid_5678#device-one",
+                "USB Webcam — USB 1234:5678 · ID device-one · up to 1920x1080",
+            ),
+            CameraInfo(
+                1, "USB Webcam", "usb#vid_1234&pid_5678#device-two",
+                "USB Webcam — USB 1234:5678 · ID device-two · up to 1920x1080",
+            ),
+        )
+        with patch("gui.dialogs.hardware_config_dialog.enumerate_cameras", return_value=cameras):
+            dialog = HardwareConfigDialog(
+                {"camera": {"type": "simulated"}},
+                "profile.json",
+            )
+        camera_fields = dialog.fields["camera"]
+        combo = camera_fields["type"]
+
+        camera_entries = [
+            index for index in range(combo.count())
+            if combo.itemData(index) == "WebcamCamera"
+        ]
+        self.assertEqual(len(camera_entries), 2)
+        self.assertIn("device-one", combo.itemText(camera_entries[0]))
+        self.assertIn("device-two", combo.itemText(camera_entries[1]))
+        self.assertIn("1920x1080", combo.itemText(camera_entries[0]))
+        self.assertEqual(camera_fields["_camera_list_status"].text(), "2 cameras detected")
+
+        combo.setCurrentIndex(camera_entries[1])
+        config = dialog.device_config()["camera"]
+        dialog._refresh_hardware_summary()
+
+        self.assertEqual(config["type"], "WebcamCamera")
+        self.assertEqual(config["device_id"], "usb#vid_1234&pid_5678#device-two")
+        self.assertEqual(config["camera_name"], "USB Webcam")
+        self.assertEqual(combo.currentData(CAMERA_INDEX_ROLE), 1)
+        self.assertEqual(combo.currentData(CAMERA_DEVICE_ID_ROLE), "usb#vid_1234&pid_5678#device-two")
+        self.assertIn("USB Webcam: WebcamCamera", dialog.hardware_summary.text())
+        dialog.close()
+
+    def test_refresh_camera_list_preserves_selected_device_id(self):
+        first = CameraInfo(0, "Webcam A", "device-a", "Webcam A — ID device-a")
+        second = CameraInfo(1, "Webcam B", "device-b", "Webcam B — ID device-b")
+        with patch(
+            "gui.dialogs.hardware_config_dialog.enumerate_cameras",
+            side_effect=[(first,), (first, second)],
+        ):
+            dialog = HardwareConfigDialog(
+                {"camera": {"type": "simulated"}},
+                "profile.json",
+            )
+            combo = dialog.fields["camera"]["type"]
+            camera_index = combo.findText(first.label)
+            combo.setCurrentIndex(camera_index)
+            dialog.fields["camera"]["_refresh_button"].click()
+
+        self.assertEqual(combo.count(), 3)
+        self.assertEqual(combo.currentData(CAMERA_DEVICE_ID_ROLE), "device-a")
+        self.assertEqual(
+            dialog.fields["camera"]["_camera_list_status"].text(),
+            "2 cameras detected",
+        )
+        dialog.close()
+
+    def test_missing_saved_camera_is_not_replaced_by_same_index_device(self):
+        connected_camera = CameraInfo(
+            0, "Other Webcam", "other-device", "Other Webcam — ID other-device"
+        )
+        with patch(
+            "gui.dialogs.hardware_config_dialog.enumerate_cameras",
+            return_value=(connected_camera,),
+        ):
+            dialog = HardwareConfigDialog(
+                {
+                    "camera": {
+                        "type": "WebcamCamera",
+                        "index": 0,
+                        "device_id": "saved-device",
+                        "camera_name": "Saved Webcam",
+                    }
+                },
+                "profile.json",
+            )
+
+        combo = dialog.fields["camera"]["type"]
+        self.assertIn("not currently detected", combo.currentText())
+        self.assertEqual(combo.currentData(CAMERA_DEVICE_ID_ROLE), "saved-device")
+        self.assertNotEqual(combo.currentData(CAMERA_DEVICE_ID_ROLE), "other-device")
         dialog.close()
 
     def test_standa_stage_form_produces_factory_config(self):
