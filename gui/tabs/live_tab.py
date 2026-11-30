@@ -11,10 +11,21 @@ from .plot_panel import PlotPanel
 from .detector_image_panel import DetectorImagePanel
 from .detector_control_panel import DetectorControlPanel
 
-try:
-    from utils import multichannel_h5
-except ImportError:
-    multichannel_h5 = None  # type: ignore
+multichannel_h5 = None
+_multichannel_h5_loaded = False
+
+
+def _load_multichannel_h5():
+    global multichannel_h5, _multichannel_h5_loaded
+    if not _multichannel_h5_loaded:
+        _multichannel_h5_loaded = True
+        try:
+            from utils import multichannel_h5 as h5_helpers
+        except ImportError:
+            multichannel_h5 = None
+        else:
+            multichannel_h5 = h5_helpers
+    return multichannel_h5
 
 
 class LiveTab(QtWidgets.QWidget):
@@ -2783,11 +2794,12 @@ class LiveTab(QtWidgets.QWidget):
 
     def _load_multichannel_h5(self, path: str) -> None:
         """Load all detectors from a multi-channel HDF5 file."""
-        if multichannel_h5 is None:
+        h5_helpers = _load_multichannel_h5()
+        if h5_helpers is None:
             QtWidgets.QMessageBox.warning(self, "Load Data", "multichannel_h5 module not available.")
             return
         try:
-            channels = multichannel_h5.load_phased(path)
+            channels = h5_helpers.load_phased(path)
         except Exception as e:
             self.status_message.emit(f"Load failed: {Path(path).name} — {e}", 8000)
             QtWidgets.QMessageBox.warning(self, "Load Data", f"Failed to load: {path}\n\n{e}")
@@ -3027,8 +3039,9 @@ class LiveTab(QtWidgets.QWidget):
                 if str(f.attrs.get("format", "")) == "multichannel_stream":
                     # Keep sequence phases separate because each may use
                     # different scan axes and cannot be plotted as one grid.
-                    if multichannel_h5 is not None:
-                        channels = multichannel_h5.load_phased(path)
+                    h5_helpers = _load_multichannel_h5()
+                    if h5_helpers is not None:
+                        channels = h5_helpers.load_phased(path)
                     else:
                         dets_grp = f.get("detectors")
                         if dets_grp:
@@ -3241,7 +3254,8 @@ class LiveTab(QtWidgets.QWidget):
 
     def export_all_channels(self) -> None:
         """Save all currently loaded/acquired multi-channel data to one HDF5 file."""
-        if multichannel_h5 is None:
+        h5_helpers = _load_multichannel_h5()
+        if h5_helpers is None:
             QtWidgets.QMessageBox.warning(self, "Export", "multichannel_h5 module not available.")
             return
         if not self.multi_coords:
@@ -3266,7 +3280,7 @@ class LiveTab(QtWidgets.QWidget):
 
         try:
             self.status_message.emit(f"Exporting channels to {Path(path).name} …", 0)
-            out = multichannel_h5.save(path, self.multi_coords)
+            out = h5_helpers.save(path, self.multi_coords)
             self.status_message.emit(
                 f"Exported {len(self.multi_coords)} channel(s) → {out.name}", 8000
             )

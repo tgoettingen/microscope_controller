@@ -102,30 +102,35 @@ except Exception:
 _SAVING_ENABLED = True
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Robust import for StreamSaver: try local utils, then adjust sys.path
-try:
-   from utils.stream_saver import StreamSaver
-except Exception:
-   pkg_root = Path(__file__).resolve().parents[1]
-   if str(pkg_root) not in sys.path:
-      sys.path.insert(0, str(pkg_root))
-   from utils.stream_saver import StreamSaver
-
-try:
-   from utils.multichannel_saver import MultiChannelSaver
-except Exception:
-   MultiChannelSaver = None  # type: ignore
-
-try:
-   from utils.image_h5_saver import ImageH5Saver
-except Exception:
-   pkg_root = Path(__file__).resolve().parents[1]
-   if str(pkg_root) not in sys.path:
-      sys.path.insert(0, str(pkg_root))
-   from utils.image_h5_saver import ImageH5Saver
-
-
 logger = logging.getLogger(__name__)
+
+StreamSaver = None
+MultiChannelSaver = None
+ImageH5Saver = None
+
+
+def _load_saver_classes() -> None:
+   """Load HDF5 savers only when acquisition starts, not during GUI startup."""
+   global StreamSaver, MultiChannelSaver, ImageH5Saver
+   if StreamSaver is not None and ImageH5Saver is not None:
+      return
+
+   try:
+      from utils.stream_saver import StreamSaver as stream_saver
+      from utils.image_h5_saver import ImageH5Saver as image_h5_saver
+   except Exception as exc:
+      logger.exception("Could not load HDF5 acquisition savers")
+      raise RuntimeError(f"Could not load acquisition saving support: {exc}") from exc
+
+   try:
+      from utils.multichannel_saver import MultiChannelSaver as multichannel_saver
+   except Exception:
+      logger.exception("Multi-channel HDF5 saver is unavailable")
+      multichannel_saver = None
+
+   StreamSaver = stream_saver
+   ImageH5Saver = image_h5_saver
+   MultiChannelSaver = multichannel_saver
 
 
 def _resolve_motors(device_map: dict, params: dict):
@@ -158,6 +163,7 @@ class MainWindow(QtWidgets.QMainWindow):
    multiaxis_sequence_advance = QtCore.pyqtSignal()
    stage_position_read_completed = QtCore.pyqtSignal(object)
    measurement_state_changed = QtCore.pyqtSignal(object)
+   run_checkpoint_state_changed = QtCore.pyqtSignal(object)
 
    def __init__(self, config_path: str = "config/default_devices.json"):
       super().__init__()
@@ -320,6 +326,9 @@ class MainWindow(QtWidgets.QMainWindow):
          self._apply_stage_position_read
       )
       self.measurement_state_changed.connect(self._apply_measurement_state)
+      self.run_checkpoint_state_changed.connect(self._apply_run_checkpoint_state)
+      self._last_run_checkpoint_path: str | None = None
+      self._recovery_available = False
       self._set_measurement_state("Finished", kind="Idle")
       self._apply_full_layout()
       self._capture_original_layout()
@@ -450,6 +459,10 @@ class MainWindow(QtWidgets.QMainWindow):
          elif kind_text == "Multi-Axis":
             self._multi_reserved = None
       self._refresh_run_button_states()
+      self._set_checkpoint_resume_enabled(
+         normalized == "Finished"
+         and not getattr(self, "_emergency_stop_latched", False)
+      )
 
       lbl = getattr(self, "_measurement_status_label", None)
       if lbl is None:
@@ -464,38 +477,88 @@ class MainWindow(QtWidgets.QMainWindow):
                lbl.setText(f"Measurement: {normalized}")
       except Exception:
          pass
-      
-      # Control stage position timer based on multiaxis state
-      # When multiaxis is running, it updates position itself, so we stop the timer
-      # When multiaxis is not running, we use the 500ms timer to update position
+
+      # Control stage position polling while multi-axis scans own the position display.
       try:
-         is_multiaxis_running = (normalized == "Running" and 
-                                (kind_text == "Multi-Axis" or kind_text == "Multi View"))
-         
-         try:
-            logger.debug("Measurement state changed: normalized=%s kind_text=%s is_multiaxis_running=%s", 
-                        normalized, kind_text, is_multiaxis_running)
-         except Exception:
-            pass
-         
+         is_multiaxis_running = (
+            normalized == "Running"
+            and kind_text in {"Multi-Axis", "Multi View"}
+         )
          if is_multiaxis_running:
-            try:
-               logger.info("Stopping stage position timer - multiaxis is running and will update position itself")
-            except Exception:
-               pass
             self._stop_stage_position_timer()
          else:
-            # When not running (including Finished state), ensure timer is running
-            try:
-               logger.info("Starting stage position timer - using 500ms timer for position updates")
-            except Exception:
-               pass
             self._start_stage_position_timer()
-      except Exception as e:
-         try:
-            logger.warning("Error controlling stage position timer: %s", e)
-         except Exception:
-            pass
+      except Exception:
+         logger.exception("Could not update stage position polling state")
+
+   @QtCore.pyqtSlot(object)
+   def _apply_run_checkpoint_state(self, payload: object) -> None:
+      if not isinstance(payload, dict):
+         logger.error("Ignoring invalid run checkpoint status payload")
+         return
+      status = payload.get("status")
+      label = getattr(self, "_run_recovery_status_label", None)
+      if status == "interrupted":
+         path = payload.get("path")
+         if not isinstance(path, str) or not path:
+            logger.error("Interrupted run checkpoint status is missing its path")
+            return
+         self._last_run_checkpoint_path = path
+         self._recovery_available = True
+         completed = payload.get("completed_points", 0)
+         phase = payload.get("phase", "Multi-Axis")
+         if label is not None:
+            label.setText(f"Recovery available: {completed} points ({phase})")
+            label.setToolTip(
+               f"Checkpoint: {path}\nResume skips completed points and repeats "
+               "any point that was underway when the run stopped."
+            )
+         button = getattr(self, "_run_checkpoint_resume_button", None)
+         if button is not None:
+            button.setText("Resume latest")
+            button.setToolTip("Resume the most recently interrupted multi-axis scan.")
+         self._set_checkpoint_resume_enabled(
+            self._measurement_state == "Finished"
+            and not self._emergency_stop_latched
+         )
+      elif status == "completed":
+         self._last_run_checkpoint_path = None
+         self._recovery_available = False
+         if label is not None:
+            label.setText("Recovery: choose a checkpoint to resume")
+            label.setToolTip("Use this action to find an interrupted scan from an earlier session.")
+         button = getattr(self, "_run_checkpoint_resume_button", None)
+         if button is not None:
+            button.setText("Find checkpoint…")
+            button.setToolTip("Find a multi-axis checkpoint to resume.")
+         self._set_checkpoint_resume_enabled(
+            self._measurement_state == "Finished"
+            and not self._emergency_stop_latched
+         )
+      elif status == "running":
+         self._last_run_checkpoint_path = payload.get("path")
+         self._recovery_available = False
+         if label is not None:
+            label.setText("Recovery: scan running")
+            label.setToolTip("A checkpoint is being updated as scan points complete.")
+         self._set_checkpoint_resume_enabled(False)
+      elif status == "error":
+         self._recovery_available = False
+         self._last_run_checkpoint_path = None
+         if label is not None:
+            label.setText("Recovery status error — inspect run log")
+            label.setToolTip(
+               f"Checkpoint update failed. Inspect this file before attempting recovery: "
+               f"{payload.get('path', 'path unavailable')}"
+            )
+         self._set_checkpoint_resume_enabled(False)
+      else:
+         logger.error("Ignoring unsupported run checkpoint status: %r", status)
+
+   def _set_checkpoint_resume_enabled(self, enabled: bool) -> None:
+      button = getattr(self, "_run_checkpoint_resume_button", None)
+      if button is not None:
+         button.setEnabled(bool(enabled))
 
 
    # ----------------- hardware reservation / run gating -----------------
@@ -727,6 +790,14 @@ class MainWindow(QtWidgets.QMainWindow):
       if calibration_tab is not None:
          calibration_tab.setEnabled(not stopped)
       self._refresh_run_button_states()
+      safety_label = getattr(self, "_emergency_stop_status_label", None)
+      if safety_label is not None:
+         safety_label.setVisible(stopped)
+         safety_label.setText("EMERGENCY STOP LATCHED — software stop only")
+      self._set_checkpoint_resume_enabled(
+         not stopped
+         and getattr(self, "_measurement_state", "Finished") == "Finished"
+      )
 
    def _emergency_stop(self) -> None:
       if self._emergency_stop_latched:
@@ -1525,6 +1596,37 @@ class MainWindow(QtWidgets.QMainWindow):
          self.statusBar().addPermanentWidget(self._measurement_status_label)
       except Exception:
          self._measurement_status_label = None
+      self._emergency_stop_status_label = QtWidgets.QLabel(self)
+      self._emergency_stop_status_label.setStyleSheet(
+         "QLabel { color: white; background-color: #b00020; font-weight: bold; "
+         "padding: 3px 6px; }"
+      )
+      self._emergency_stop_status_label.setToolTip(
+         "Software Emergency Stop is latched. This is not a safety-rated hardware interlock."
+      )
+      self._emergency_stop_status_label.setVisible(False)
+      self.statusBar().addPermanentWidget(self._emergency_stop_status_label)
+      try:
+         self._run_recovery_status_label = QtWidgets.QLabel("Recovery: no interrupted scan", self)
+         self._run_recovery_status_label.setToolTip(
+            "Choose Find checkpoint to locate an interrupted run, including one from a previous session."
+         )
+         self.statusBar().addPermanentWidget(self._run_recovery_status_label)
+         self._run_checkpoint_resume_button = QtWidgets.QPushButton("Resume…", self)
+         self._run_checkpoint_resume_button.setToolTip(
+            "Find a multi-axis checkpoint to resume."
+         )
+         self._run_checkpoint_resume_button.setEnabled(True)
+         self._run_checkpoint_resume_button.clicked.connect(
+            lambda: self._resume_multiaxis_checkpoint(self._last_run_checkpoint_path)
+         )
+         self.statusBar().addPermanentWidget(self._run_checkpoint_resume_button)
+         self._run_recovery_status_label.setText(
+            "Recovery: choose a checkpoint to resume"
+         )
+      except Exception:
+         self._run_recovery_status_label = None
+         self._run_checkpoint_resume_button = None
       try:
          self._multiaxis_progress_label = QtWidgets.QLabel(self)
          self._multiaxis_progress_label.setMinimumWidth(240)
@@ -2305,7 +2407,9 @@ class MainWindow(QtWidgets.QMainWindow):
       load_data_action.triggered.connect(lambda: self.live_tab._on_load_data())
       file_menu.addAction(load_data_action)
       resume_multiaxis_action = QAction("Resume Multi-Axis Run…", self)
-      resume_multiaxis_action.triggered.connect(self._resume_multiaxis_checkpoint)
+      resume_multiaxis_action.triggered.connect(
+         lambda: self._resume_multiaxis_checkpoint()
+      )
       file_menu.addAction(resume_multiaxis_action)
 
       keep_layout_action = QAction("Keep Current Layout When Loading", self)
@@ -3842,6 +3946,16 @@ class MainWindow(QtWidgets.QMainWindow):
             return
       if self.orch_thread is not None:
             return
+      if _SAVING_ENABLED:
+         try:
+            _load_saver_classes()
+         except RuntimeError as exc:
+            QtWidgets.QMessageBox.critical(
+               self,
+               "Acquisition Saving Unavailable",
+               f"The Strip Chart was not started because saving support could not load.\n\n{exc}",
+            )
+            return
 
       # Refuse to start if a running multi-axis scan is already using any of
       # the detectors the strip chart would poll.
@@ -4363,15 +4477,17 @@ class MainWindow(QtWidgets.QMainWindow):
          self._multi_sequence_measurement_id = None
          self._close_multiaxis_sequence_saver()
 
-   def _resume_multiaxis_checkpoint(self):
-      path, _ = QtWidgets.QFileDialog.getOpenFileName(
-         self,
-         "Resume Multi-Axis Run",
-         str(self._project_data_dir()),
-         "Run checkpoints (*.run.json)",
-      )
-      if not path:
-         return
+   def _resume_multiaxis_checkpoint(self, checkpoint_path: str | None = None):
+      path = checkpoint_path
+      if path is None:
+         path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Resume Multi-Axis Run",
+            str(self._project_data_dir()),
+            "Run checkpoints (*.run.json)",
+         )
+         if not path:
+            return
       try:
          checkpoint = RunCheckpoint.load(path)
       except Exception as exc:
@@ -4464,6 +4580,14 @@ class MainWindow(QtWidgets.QMainWindow):
       ):
          try:
             checkpoint.mark_interrupted()
+            self.run_checkpoint_state_changed.emit(
+               {
+                  "status": "interrupted",
+                  "path": str(checkpoint.path),
+                  "completed_points": checkpoint.completed_points,
+                  "phase": checkpoint.phase,
+               }
+            )
          except Exception:
             logger.exception("Could not mark the failed resume as interrupted")
          self._multi_run_checkpoint = None
@@ -4490,6 +4614,16 @@ class MainWindow(QtWidgets.QMainWindow):
             str(exc),
          )
          return False
+      if _SAVING_ENABLED:
+         try:
+            _load_saver_classes()
+         except RuntimeError as exc:
+            QtWidgets.QMessageBox.critical(
+               self,
+               "Acquisition Saving Unavailable",
+               f"The Multi-Axis scan was not started because saving support could not load.\n\n{exc}",
+            )
+            return False
 
       # Stop stage position timer when multiaxis starts - multiaxis will update position itself
       try:
@@ -5097,6 +5231,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if stream_saver is not None and getattr(stream_saver, "h5_path", None):
                   run_checkpoint.add_output_segment(stream_saver.h5_path)
          self._multi_run_checkpoint = run_checkpoint
+         self._last_run_checkpoint_path = str(run_checkpoint.path)
+         self.run_checkpoint_state_changed.emit(
+            {"status": "running", "path": self._last_run_checkpoint_path}
+         )
       except Exception as exc:
          logger.exception("Could not create or update the multi-axis run checkpoint")
          QtWidgets.QMessageBox.warning(
@@ -5281,13 +5419,31 @@ class MainWindow(QtWidgets.QMainWindow):
                try:
                   if worker_failed or not runner.completed_normally:
                      run_checkpoint.mark_interrupted()
+                     checkpoint_status = "interrupted"
                   else:
                      run_checkpoint.mark_completed()
+                     checkpoint_status = "completed"
                except Exception:
                   logger.exception("Could not finalize the multi-axis run checkpoint")
+                  checkpoint_status = "error"
+               self.run_checkpoint_state_changed.emit(
+                  {
+                     "status": checkpoint_status,
+                     "path": str(run_checkpoint.path),
+                     "completed_points": run_checkpoint.completed_points,
+                     "phase": run_checkpoint.phase,
+                  }
+               )
                self._multi_run_checkpoint = None
+               progress_status = (
+                  "complete"
+                  if checkpoint_status == "completed"
+                  else "interrupted"
+                  if checkpoint_status == "interrupted"
+                  else "checkpoint error"
+               )
                self.multiaxis_progress_changed.emit(
-                  f"Multi-axis: finished ({self._multi_point_count} points)"
+                  f"Multi-axis: {progress_status} ({self._multi_point_count} completed points)"
                )
                for detector_device in multi_axis_started_detectors:
                   try:
