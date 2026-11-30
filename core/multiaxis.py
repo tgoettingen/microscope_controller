@@ -701,9 +701,24 @@ class MultiAxisExperiment:
 class MultiAxisRunner:
     """Generic N-dimensional scan engine."""
 
-    def __init__(self, experiment: MultiAxisExperiment, on_move: callable | None = None):
+    def __init__(
+        self,
+        experiment: MultiAxisExperiment,
+        on_move: callable | None = None,
+        *,
+        skip_points: int = 0,
+        on_point_start: callable | None = None,
+        on_point_complete: callable | None = None,
+    ):
         self.exp = experiment
         self._running = False
+        if isinstance(skip_points, bool) or not isinstance(skip_points, int) or skip_points < 0:
+            raise ValueError("skip_points must be a non-negative integer")
+        self.skip_points = skip_points
+        self.on_point_start = on_point_start
+        self.on_point_complete = on_point_complete
+        self._point_index = 0
+        self.completed_normally = False
         # optional callback called when an axis move completes:
         #   on_move(axis_name: str, pos: Any, state: dict)
         self.on_move = on_move
@@ -713,19 +728,35 @@ class MultiAxisRunner:
 
     def run(self):
         self._running = True
+        self.completed_normally = False
+        self._point_index = 0
 
         for axis in self.exp.axes:
             axis.prepare()
 
         state: Dict[str, Any] = {}
         self._recurse_axis(0, state)
+        if self.skip_points > self._point_index:
+            raise ValueError(
+                f"Checkpoint skips {self.skip_points} points, "
+                f"but the configured scan contains only {self._point_index}"
+            )
+        self.completed_normally = self._running
 
     def _recurse_axis(self, axis_idx: int, state: Dict[str, Any]):
         if not self._running:
             return
 
         if axis_idx >= len(self.exp.axes):
+            point_index = self._point_index
+            self._point_index += 1
+            if point_index < self.skip_points:
+                return
+            if callable(self.on_point_start):
+                self.on_point_start(state.copy())
             self.exp.measure(state)
+            if callable(self.on_point_complete):
+                self.on_point_complete(state.copy())
             return
 
         axis = self.exp.axes[axis_idx]

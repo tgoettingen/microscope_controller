@@ -51,8 +51,11 @@ try:
 except Exception:
    pass
 
-from core.factory import build_devices, load_config
+from core.factory import load_config
+from core.device_session import DeviceSession
 from core.orchestrator import Orchestrator
+from core.safety import send_emergency_commands
+from core.run_checkpoint import RunCheckpoint
 from core.experiment import (
    ExperimentDefinition, Position, ChannelConfig,
    TimeLapseConfig, ZStackConfig,
@@ -172,6 +175,7 @@ class MainWindow(QtWidgets.QMainWindow):
       # Current detector selection coming from MultiAxisTab.
       # None => no filtering (show all); set[str] => show only these ids.
       self._selected_detectors_for_display: set[str] | None = None
+      self._emergency_stop_latched = False
 
       self.orch_thread: threading.Thread | None = None
       self.orch: Orchestrator | None = None
@@ -179,6 +183,8 @@ class MainWindow(QtWidgets.QMainWindow):
       self.multi_runner: MultiAxisRunner | None = None
       self.multi_thread: threading.Thread | None = None
       self._multi_point_count = 0
+      self._multi_run_checkpoint: RunCheckpoint | None = None
+      self._multi_resume_output_id: str | None = None
       self._multi_sequence_remaining: list[tuple[str, dict]] = []
       self._multi_sequence_active = False
       self._multi_sequence_output_dir: Path | None = None
@@ -205,6 +211,7 @@ class MainWindow(QtWidgets.QMainWindow):
       # Device tracking for multi-axis
       self.devices_built = False
       self.devices_released = True
+      self.device_session = DeviceSession()
       self.cam = None
       self.stage = None
       self.focus = None
@@ -533,6 +540,46 @@ class MainWindow(QtWidgets.QMainWindow):
          return [str(detector_id) for detector_id in get_detector_ids()]
       return [str(getattr(detector, "name", getattr(detector, "port", "detector")))]
 
+   def _detector_ids_for_devices(self, detector_obj=None) -> list[str]:
+      if detector_obj is None:
+         detector_obj = getattr(self, "det", None)
+      detectors = detector_obj if isinstance(detector_obj, list) else [detector_obj]
+      return [
+         detector_id
+         for detector in detectors
+         for detector_id in self._detector_ids_for_device(detector)
+      ]
+
+   @staticmethod
+   def _detector_ids_from_config(config: dict) -> list[str]:
+      detector_cfg = config.get("detector", [])
+      entries = detector_cfg if isinstance(detector_cfg, list) else [detector_cfg]
+      detector_ids = []
+      for index, entry in enumerate(entries):
+         if not isinstance(entry, dict):
+            continue
+         name = str(entry.get("name") or entry.get("port") or f"detector{index + 1}")
+         if entry.get("channel_count") == 2:
+            detector_ids.extend([f"{name} CH1", f"{name} CH2"])
+         else:
+            detector_ids.append(name)
+      return detector_ids
+
+   @staticmethod
+   def _expand_detector_selections(selected: list[str], available: list[str]) -> list[str]:
+      expanded = []
+      for detector_id in selected:
+         if detector_id in available:
+            expanded.append(detector_id)
+            continue
+         channel_ids = [
+            available_id
+            for available_id in available
+            if available_id.startswith(f"{detector_id} CH")
+         ]
+         expanded.extend(channel_ids or [detector_id])
+      return list(dict.fromkeys(expanded))
+
    def _strip_chart_hardware(self) -> tuple[set[str], set[str]]:
       """(detectors, motors) the strip chart will use.
 
@@ -614,11 +661,15 @@ class MainWindow(QtWidgets.QMainWindow):
       """
       strip_running = getattr(self, "orch_thread", None) is not None
       multi_running = getattr(self, "multi_thread", None) is not None
+      emergency_stopped = bool(getattr(self, "_emergency_stop_latched", False))
 
       strip_btn = getattr(getattr(self, "demo_tab", None), "start_btn", None)
       if strip_btn is not None:
          try:
-            if strip_running:
+            if emergency_stopped:
+               strip_btn.setEnabled(False)
+               strip_btn.setToolTip("Reset the Emergency Stop before starting a run.")
+            elif strip_running:
                strip_btn.setEnabled(False)
                strip_btn.setToolTip("Strip Chart is already running.")
             else:
@@ -634,7 +685,10 @@ class MainWindow(QtWidgets.QMainWindow):
       multi_btn = getattr(getattr(self, "multi_tab", None), "start_btn", None)
       if multi_btn is not None:
          try:
-            if multi_running:
+            if emergency_stopped:
+               multi_btn.setEnabled(False)
+               multi_btn.setToolTip("Reset the Emergency Stop before starting a run.")
+            elif multi_running:
                multi_btn.setEnabled(False)
                multi_btn.setToolTip("Multi‑Axis is already running.")
             else:
@@ -646,6 +700,103 @@ class MainWindow(QtWidgets.QMainWindow):
                   if conflict else "")
          except Exception:
             pass
+
+   def _apply_emergency_stop_state(self) -> None:
+      stopped = self._emergency_stop_latched
+      if hasattr(self, "_reset_emergency_stop_action"):
+         self._reset_emergency_stop_action.setEnabled(stopped)
+      if hasattr(self, "_emergency_stop_button"):
+         self._emergency_stop_button.setText(
+            "STOP LATCHED" if stopped else "EMERGENCY STOP"
+         )
+         self._emergency_stop_button.setEnabled(not stopped)
+      stage_tab = getattr(self, "stage_control_tab", None)
+      if stage_tab is not None:
+         stage_tab.set_emergency_stopped(stopped)
+      excitation_tab = getattr(self, "excitation_control_tab", None)
+      if excitation_tab is not None:
+         excitation_tab.setEnabled(not stopped)
+      multiview_tab = getattr(self, "multiviewctl_tab", None)
+      if multiview_tab is not None:
+         multiview_tab.setEnabled(not stopped)
+      calibration_tab = getattr(self, "stage_calibration_tab", None)
+      if calibration_tab is not None:
+         calibration_tab.setEnabled(not stopped)
+      self._refresh_run_button_states()
+
+   def _emergency_stop(self) -> None:
+      if self._emergency_stop_latched:
+         return
+
+      self._emergency_stop_latched = True
+      self._apply_emergency_stop_state()
+      self._multi_sequence_remaining.clear()
+      self._multi_sequence_active = False
+
+      motion_devices = []
+      for device in (getattr(self, "stage", None), getattr(self, "focus", None)):
+         if device is not None and all(device is not existing for existing in motion_devices):
+            motion_devices.append(device)
+
+      illumination_devices = []
+      for device in (getattr(self, "light", None), getattr(self, "excitation", None)):
+         if isinstance(device, (list, tuple)):
+            candidates = device
+         else:
+            candidates = (device,)
+         for candidate in candidates:
+            if candidate is not None and all(
+               candidate is not existing for existing in illumination_devices
+            ):
+               illumination_devices.append(candidate)
+
+      self.statusBar().showMessage(
+         "Emergency Stop latched: stop commands sent; reset explicitly to resume.", 10000
+      )
+      logger.critical("Software Emergency Stop activated")
+      send_emergency_commands(motion_devices, illumination_devices)
+
+      for runner in (
+         getattr(self, "orch", None),
+         getattr(self, "multi_runner", None),
+         getattr(self, "multiview_runner", None),
+      ):
+         stop = getattr(runner, "stop", None)
+         if callable(stop):
+            try:
+               stop()
+            except Exception:
+               logger.exception("Could not stop active acquisition runner")
+
+      for stop_run in (
+         self._stop_experiment,
+         self._stop_multiaxis,
+         self._stop_multiview_scan,
+      ):
+         try:
+            stop_run()
+         except Exception:
+            logger.exception("Could not request an active run to stop")
+
+   def _reset_emergency_stop(self) -> None:
+      if not self._emergency_stop_latched:
+         return
+      answer = QtWidgets.QMessageBox.question(
+         self,
+         "Reset Emergency Stop",
+         "Reset the software stop latch and re-enable motion and run controls?\n\n"
+         "Confirm that the hardware is safe to operate before continuing.",
+         QtWidgets.QMessageBox.StandardButton.Yes
+         | QtWidgets.QMessageBox.StandardButton.No,
+         QtWidgets.QMessageBox.StandardButton.No,
+      )
+      if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+         return
+
+      self._emergency_stop_latched = False
+      self._apply_emergency_stop_state()
+      self.statusBar().showMessage("Emergency Stop reset.", 5000)
+      logger.warning("Software Emergency Stop reset by operator")
 
 
    def _close_all_stream_savers(self):
@@ -1386,6 +1537,17 @@ class MainWindow(QtWidgets.QMainWindow):
          self.statusBar().addPermanentWidget(self._stage_position_label)
       except Exception:
          self._stage_position_label = None
+
+      self._emergency_stop_button = QtWidgets.QPushButton("EMERGENCY STOP", self)
+      self._emergency_stop_button.setStyleSheet(
+         "QPushButton { background-color: #b71c1c; color: white; font-weight: bold; "
+         "padding: 4px 10px; }"
+      )
+      self._emergency_stop_button.setToolTip(
+         "Software stop: halt supported motion and runs, and switch off illumination."
+      )
+      self._emergency_stop_button.clicked.connect(self._emergency_stop)
+      self.statusBar().addPermanentWidget(self._emergency_stop_button)
       
       # connect stream toggle signals from live tab
       self.live_tab.stream_toggled.connect(self._on_stream_toggled)
@@ -2138,6 +2300,9 @@ class MainWindow(QtWidgets.QMainWindow):
       load_data_action.setShortcut("Ctrl+O")
       load_data_action.triggered.connect(lambda: self.live_tab._on_load_data())
       file_menu.addAction(load_data_action)
+      resume_multiaxis_action = QAction("Resume Multi-Axis Run…", self)
+      resume_multiaxis_action.triggered.connect(self._resume_multiaxis_checkpoint)
+      file_menu.addAction(resume_multiaxis_action)
 
       keep_layout_action = QAction("Keep Current Layout When Loading", self)
       keep_layout_action.setCheckable(True)
@@ -2240,6 +2405,20 @@ class MainWindow(QtWidgets.QMainWindow):
          speed_menu.addAction(act)
 
       # --- Action menu ---
+      safety_menu = menubar.addMenu("&Safety")
+      self._emergency_stop_action = QAction("Emergency Stop", self)
+      self._emergency_stop_action.setShortcut("Ctrl+Shift+Escape")
+      self._emergency_stop_action.setToolTip(
+         "Stop supported motion, active runs, and illumination. Software stop only."
+      )
+      self._emergency_stop_action.triggered.connect(self._emergency_stop)
+      safety_menu.addAction(self._emergency_stop_action)
+
+      self._reset_emergency_stop_action = QAction("Reset Emergency Stop…", self)
+      self._reset_emergency_stop_action.setEnabled(False)
+      self._reset_emergency_stop_action.triggered.connect(self._reset_emergency_stop)
+      safety_menu.addAction(self._reset_emergency_stop_action)
+
       action_menu = menubar.addMenu("&Action")
 
       run_multiaxis_action = QAction("Run Multi‑Axis", self)
@@ -2681,6 +2860,9 @@ class MainWindow(QtWidgets.QMainWindow):
       Returns:
           True if execution successful, False otherwise
       """
+      if self._emergency_stop_latched:
+         logger.warning("Ignoring plugin movement request while Emergency Stop is latched")
+         return False
       if not commands:
          return False
       
@@ -3469,14 +3651,11 @@ class MainWindow(QtWidgets.QMainWindow):
       if checked:
          # Ensure devices are built before showing
          if not self.devices_built or self.devices_released:
-            try:
-               logger.info("Building devices for stage control panel")
-               self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation = build_devices(self._config_path)
-               self.devices_built = True
-               self.devices_released = False
-            except Exception as exc:
-               logger.error("Failed to build devices: %s", exc)
-               QtWidgets.QMessageBox.critical(self, "Device Error", f"Could not build devices:\n{exc}")
+            logger.info("Building devices for stage control panel")
+            if not self._build_devices_now():
+               QtWidgets.QMessageBox.critical(
+                  self, "Device Error", "Could not build devices. Review the application log."
+               )
                return False
          
          # Update the tab with devices
@@ -3518,14 +3697,11 @@ class MainWindow(QtWidgets.QMainWindow):
       if checked:
          # Ensure devices are built before showing
          if not self.devices_built or self.devices_released:
-            try:
-               logger.info("Building devices for excitation control panel")
-               self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation = build_devices(self._config_path)
-               self.devices_built = True
-               self.devices_released = False
-            except Exception as exc:
-               logger.error("Failed to build devices: %s", exc)
-               QtWidgets.QMessageBox.critical(self, "Device Error", f"Could not build devices:\n{exc}")
+            logger.info("Building devices for excitation control panel")
+            if not self._build_devices_now():
+               QtWidgets.QMessageBox.critical(
+                  self, "Device Error", "Could not build devices. Review the application log."
+               )
                return False
          
          if self.excitation is None:
@@ -3562,14 +3738,11 @@ class MainWindow(QtWidgets.QMainWindow):
       if checked:
          # Ensure devices are built before showing
          if not self.devices_built or self.devices_released:
-            try:
-               logger.info("Building devices for stage calibration panel")
-               self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation = build_devices(self._config_path)
-               self.devices_built = True
-               self.devices_released = False
-            except Exception as exc:
-               logger.error("Failed to build devices: %s", exc)
-               QtWidgets.QMessageBox.critical(self, "Device Error", f"Could not build devices:\n{exc}")
+            logger.info("Building devices for stage calibration panel")
+            if not self._build_devices_now():
+               QtWidgets.QMessageBox.critical(
+                  self, "Device Error", "Could not build devices. Review the application log."
+               )
                return False
          
          if self.stage is None:
@@ -3660,6 +3833,9 @@ class MainWindow(QtWidgets.QMainWindow):
       )
 
    def _start_experiment(self, cfg: dict):
+      if self._emergency_stop_latched:
+            self.statusBar().showMessage("Reset the Emergency Stop before starting a run.", 5000)
+            return
       if self.orch_thread is not None:
             return
 
@@ -3684,23 +3860,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
       # Reuse existing devices if they are already built and still connected.
       if not self.devices_built or self.devices_released:
-         cam, stage, focus, light, fw, det, excitation = build_devices(self._config_path)
-         self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation = cam, stage, focus, light, fw, det, excitation
-         self.devices_built = True
-         self.devices_released = False
-         # Ensure ComPort detectors are in their intended stream mode before acquisition.
-         self._set_comport_mode_for_all(det)
-         self._connect_detector_errors(det)
-      else:
-         cam, stage, focus, light, fw, det, excitation = self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation
+         if not self._build_devices_now():
+            QtWidgets.QMessageBox.warning(
+               self,
+               "Strip Chart",
+               "Could not build the configured devices. Review the application log "
+               "and hardware configuration before retrying.",
+            )
+            return
+      cam, stage, focus, light, fw, det, excitation = (
+         self.cam,
+         self.stage,
+         self.focus,
+         self.light,
+         self.fw,
+         self.det,
+         self.excitation,
+      )
       # populate available detectors in multi-axis tab
       try:
-         det_ids = []
-         if isinstance(det, list):
-            for d in det:
-               det_ids.append(getattr(d, "name", getattr(d, "port", "detector")))
-         else:
-            det_ids.append(getattr(det, "name", getattr(det, "port", "detector")))
+         det_ids = self._detector_ids_for_devices(det)
          self.multi_tab.set_available_detectors(det_ids)
       except Exception:
          pass
@@ -3748,7 +3927,24 @@ class MainWindow(QtWidgets.QMainWindow):
             on_detector_sample=self._on_detector_sample,
          on_axis_event=self._on_axis_event,
       )
-      self.orch.initialize()
+      try:
+         self.orch.initialize()
+      except Exception as exc:
+         logger.exception("Could not initialize devices for the Strip Chart")
+         self.orch = None
+         release_errors = self.device_session.release()
+         if release_errors:
+            logger.error("Device cleanup after initialization failure was incomplete: %s", release_errors)
+         self.devices_built = False
+         self.devices_released = not self.device_session.has_devices
+         self.statusBar().showMessage(f"Device initialization failed: {exc}", 10000)
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Device Initialization Failed",
+            f"Could not initialize all configured devices:\n{exc}\n\n"
+            "Check the hardware connections and log, then retry.",
+         )
+         return
 
       try:
          logger.info("Orchestrator initialized")
@@ -3760,10 +3956,8 @@ class MainWindow(QtWidgets.QMainWindow):
       det_list = []
       if selected:
          det_list = selected
-      elif isinstance(det, list):
-         det_list = [getattr(d, "name", getattr(d, "port", "detector")) for d in det]
       else:
-         det_list = [getattr(det, "name", getattr(det, "port", "detector"))]
+         det_list = self._detector_ids_for_devices(det)
 
       try:
          out_dir = self._resolve_output_dir(cfg.get("output_dir"))
@@ -4085,6 +4279,9 @@ class MainWindow(QtWidgets.QMainWindow):
    # ----------------- multi‑axis experiment -----------------
 
    def _start_multiaxis(self):
+      if self._emergency_stop_latched:
+         self.statusBar().showMessage("Reset the Emergency Stop before starting a run.", 5000)
+         return
       if self.multi_thread is not None:
          return
 
@@ -4149,6 +4346,8 @@ class MainWindow(QtWidgets.QMainWindow):
       self._start_next_multiaxis_sequence()
 
    def _start_next_multiaxis_sequence(self):
+      if self._emergency_stop_latched:
+         return
       if self.multi_thread is not None or not self._multi_sequence_remaining:
          return
       phase, scan_data = self._multi_sequence_remaining.pop(0)
@@ -4160,13 +4359,123 @@ class MainWindow(QtWidgets.QMainWindow):
          self._multi_sequence_measurement_id = None
          self._close_multiaxis_sequence_saver()
 
+   def _resume_multiaxis_checkpoint(self):
+      path, _ = QtWidgets.QFileDialog.getOpenFileName(
+         self,
+         "Resume Multi-Axis Run",
+         str(self._project_data_dir()),
+         "Run checkpoints (*.run.json)",
+      )
+      if not path:
+         return
+      try:
+         checkpoint = RunCheckpoint.load(path)
+      except Exception as exc:
+         QtWidgets.QMessageBox.warning(
+            self, "Resume Multi-Axis Run", f"Could not read the checkpoint:\n{exc}"
+         )
+         return
+      if checkpoint.status == "completed":
+         QtWidgets.QMessageBox.information(
+            self, "Resume Multi-Axis Run", "This run is already marked completed."
+         )
+         return
+      if checkpoint.sequence:
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Resume Multi-Axis Run",
+            "Recovery of pre/main/post sequences is not supported yet. "
+            "This checkpoint was preserved without changing its output files.",
+         )
+         return
+      if self.orch_thread is not None:
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Resume Multi-Axis Run",
+            "Stop the Strip Chart before resuming so its output files and hardware "
+            "cannot be shared with the resumed scan.",
+         )
+         return
+      if self.stream_savers or self._mc_saver is not None or self._multi_sequence_saver is not None:
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Resume Multi-Axis Run",
+            "Close active detector streams before resuming so the scan can write "
+            "to separate output files.",
+         )
+         return
+      if self.image_saver is not None:
+         try:
+            self.image_saver.close()
+         except Exception as exc:
+            QtWidgets.QMessageBox.warning(
+               self,
+               "Resume Multi-Axis Run",
+               f"Could not safely close the existing camera output file:\n{exc}",
+            )
+            return
+         self.image_saver = None
+         self._image_saver_out_dir = None
+      if self.multi_thread is not None:
+         QtWidgets.QMessageBox.warning(
+            self, "Resume Multi-Axis Run", "Stop the active scan before resuming another run."
+         )
+         return
+
+      underway = checkpoint.in_progress_point
+      point_text = (
+         f"\n\nThe interrupted point was {underway} and will be repeated."
+         if underway is not None
+         else "\n\nNo point was in progress; the next point will run."
+      )
+      answer = QtWidgets.QMessageBox.question(
+         self,
+         "Confirm Multi-Axis Resume",
+         f"Resume the {checkpoint.phase} scan?\n"
+         f"{checkpoint.completed_points} fully completed points will be skipped."
+         f"{point_text}\n\nNew data will be written to new output files; "
+         "existing partial files will not be reopened or truncated.",
+         QtWidgets.QMessageBox.StandardButton.Yes
+         | QtWidgets.QMessageBox.StandardButton.No,
+         QtWidgets.QMessageBox.StandardButton.No,
+      )
+      if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+         return
+
+      self._multi_sequence_remaining.clear()
+      self._multi_sequence_active = False
+      self._multi_resume_output_id = uuid.uuid4().hex[:8]
+      scan_data = deepcopy(checkpoint.scan_data)
+      for axis in (scan_data.get("multiaxis") or {}).get("axes", []):
+         if axis.get("axis_type") == "Channel":
+            channels = axis.get("params", {}).get("channels", [])
+            axis["params"]["channels"] = [
+               ChannelConfig(**channel) if isinstance(channel, dict) else channel
+               for channel in channels
+            ]
+      if not self._start_multiaxis_scan(
+         scan_data,
+         checkpoint.phase,
+         resume_checkpoint=checkpoint,
+      ):
+         try:
+            checkpoint.mark_interrupted()
+         except Exception:
+            logger.exception("Could not mark the failed resume as interrupted")
+         self._multi_run_checkpoint = None
+
    def _start_multiaxis_scan(
       self,
       scan_data: dict,
       phase: str,
+      resume_checkpoint: RunCheckpoint | None = None,
    ) -> bool:
+      if self._emergency_stop_latched:
+         return False
       if self.multi_thread is not None:
             return False
+      if resume_checkpoint is None:
+         self._multi_resume_output_id = None
 
       # Stop stage position timer when multiaxis starts - multiaxis will update position itself
       try:
@@ -4222,12 +4531,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
       # Build devices only if not already built or if previously released
       if not self.devices_built or self.devices_released:
-         self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation = build_devices(self._config_path)
-         # Ensure ComPort detectors are in their intended stream mode before acquisition.
-         self._set_comport_mode_for_all(self.det)
-         self._connect_detector_errors(self.det)
-         self.devices_built = True
-         self.devices_released = False
+         if not self._build_devices_now():
+            QtWidgets.QMessageBox.warning(
+               self,
+               "Multi‑Axis",
+               "Could not build the configured devices. Review the application log "
+               "and hardware configuration before retrying.",
+            )
+            return False
 
          try:
             det_count = len(self.det) if isinstance(self.det, list) else (1 if self.det is not None else 0)
@@ -4245,12 +4556,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
          # populate available detectors in multi-axis tab
          try:
-            det_ids = []
-            if isinstance(self.det, list):
-               for d in self.det:
-                  det_ids.append(getattr(d, "name", getattr(d, "port", "detector")))
-            else:
-               det_ids.append(getattr(self.det, "name", getattr(self.det, "port", "detector")))
+            det_ids = self._detector_ids_for_devices(self.det)
             self.multi_tab.set_available_detectors(det_ids)
          except Exception:
             pass
@@ -4595,6 +4901,7 @@ class MainWindow(QtWidgets.QMainWindow):
          logger.exception("Failed to prepare Live plot for multi-axis scan")
 
       try:
+         resume_output_id = uuid.uuid4().hex[:8] if resume_checkpoint is not None else None
          demo_settings = scan_data.get("demo") or {}
          output_dir = demo_settings.get(
             "output_dir",
@@ -4627,7 +4934,12 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             if active_saver is None:
                base_path = self._multi_sequence_base_path
-               if not self._multi_sequence_active and self._experiment_filename:
+               if resume_output_id is not None:
+                  base_path = out_dir / (
+                     f"{time.strftime('%Y%m%d_%H%M%S')}__resume_{resume_output_id}"
+                     "__multichannel"
+                  )
+               elif not self._multi_sequence_active and self._experiment_filename:
                   experiment_name = re.sub(
                      r"[^A-Za-z0-9_.-]+",
                      "_",
@@ -4668,7 +4980,17 @@ class MainWindow(QtWidgets.QMainWindow):
                   pass
                if _SAVING_ENABLED and det_id not in self.stream_savers:
                   base_path = None
-                  if not self._multi_sequence_active and self._experiment_filename:
+                  if resume_output_id is not None:
+                     safe_detector_id = re.sub(
+                        r"[^A-Za-z0-9_.-]+",
+                        "_",
+                        str(det_id).strip().replace(" ", "_"),
+                     )
+                     base_path = out_dir / (
+                        f"{time.strftime('%Y%m%d_%H%M%S')}__resume_{resume_output_id}"
+                        f"__{safe_detector_id}"
+                     )
+                  elif not self._multi_sequence_active and self._experiment_filename:
                      experiment_name = re.sub(
                         r"[^A-Za-z0-9_.-]+",
                         "_",
@@ -4718,7 +5040,7 @@ class MainWindow(QtWidgets.QMainWindow):
          # mechanism (handled by set_preferred_plot_xaxis called earlier above).
       except Exception:
          logger.exception("Failed to prepare multi-axis stream saving")
-         if self._multi_sequence_active:
+         if self._multi_sequence_active or resume_checkpoint is not None:
             for detector_device in multi_axis_started_detectors:
                try:
                   detector_device.stop()
@@ -4728,6 +5050,52 @@ class MainWindow(QtWidgets.QMainWindow):
                      getattr(detector_device, "name", getattr(detector_device, "port", "detector")),
                   )
             return False
+
+      try:
+         if resume_checkpoint is None:
+            demo_settings = scan_data.get("demo") or {}
+            checkpoint_dir = self._resolve_output_dir(
+                  demo_settings.get("output_dir", str(self._project_data_dir()))
+            )
+            checkpoint_name = (
+                  f"{time.strftime('%Y%m%d_%H%M%S')}__{uuid.uuid4().hex[:8]}"
+                  f"__{phase.lower().replace(' ', '_')}.run.json"
+            )
+            run_checkpoint = RunCheckpoint.create(
+                  checkpoint_dir / checkpoint_name,
+                  scan_data=scan_data,
+                  phase=phase,
+                  sequence=self._multi_sequence_active,
+            )
+         else:
+            run_checkpoint = resume_checkpoint
+            run_checkpoint.mark_running()
+
+         active_saver = (
+            self._multi_sequence_saver
+            if self._multi_sequence_active
+            else self._mc_saver
+         )
+         if active_saver is not None and getattr(active_saver, "h5_path", None):
+            run_checkpoint.add_output_segment(active_saver.h5_path)
+         for detector_id in det_list:
+            stream_saver = self.stream_savers.get(detector_id)
+            if stream_saver is not None and getattr(stream_saver, "h5_path", None):
+                  run_checkpoint.add_output_segment(stream_saver.h5_path)
+         self._multi_run_checkpoint = run_checkpoint
+      except Exception as exc:
+         logger.exception("Could not create or update the multi-axis run checkpoint")
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Multi-Axis Checkpoint",
+            f"Could not prepare a recovery checkpoint; the scan was not started.\n\n{exc}",
+         )
+         for detector_device in multi_axis_started_detectors:
+            try:
+                  detector_device.stop()
+            except Exception:
+                  logger.exception("Could not stop detector after checkpoint setup failure")
+         return False
 
       def measure(state: dict):
             self._multi_point_count += 1
@@ -4747,6 +5115,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   "experiment_phase": phase,
                   "state": state,
                   "timestamp": time.time(),
+                  "output_dir": str(out_dir),
                }
                self._on_image(img, meta)
 
@@ -4854,22 +5223,36 @@ class MainWindow(QtWidgets.QMainWindow):
                               if saver:
                                  saver.append_sample(time.time(), float(sample_value), meta=sample_meta)
                         except Exception:
-                           pass
+                           logger.exception(
+                              "Could not save detector sample for %s",
+                              det_id,
+                           )
+                           raise
                   except Exception:
-                     continue
+                     logger.exception(
+                        "Could not acquire or persist detector data for %s",
+                        getattr(d, "name", getattr(d, "port", "detector")),
+                     )
+                     raise
 
       exp = MultiAxisExperiment(axes=axes, measure=measure)
-      # pass on_move callback so we can persist axis move events (X/Y/Z/Channel/Detector/...)
-      self.multi_runner = MultiAxisRunner(exp, on_move=self._on_axis_move)
+      self.multi_runner = MultiAxisRunner(
+         exp,
+         on_move=self._on_axis_move,
+         skip_points=run_checkpoint.completed_points,
+         on_point_start=run_checkpoint.begin_point,
+         on_point_complete=lambda _state: run_checkpoint.complete_point(),
+      )
 
       def worker():
             worker_failed = False
+            runner = self.multi_runner
             try:
                try:
                   logger.info("Multi-axis worker started")
                except Exception:
                   pass
-               self.multi_runner.run()
+               runner.run()
                try:
                   logger.info("Multi-axis worker finished")
                except Exception:
@@ -4881,6 +5264,14 @@ class MainWindow(QtWidgets.QMainWindow):
                except Exception:
                   pass
             finally:
+               try:
+                  if worker_failed or not runner.completed_normally:
+                     run_checkpoint.mark_interrupted()
+                  else:
+                     run_checkpoint.mark_completed()
+               except Exception:
+                  logger.exception("Could not finalize the multi-axis run checkpoint")
+               self._multi_run_checkpoint = None
                self.multiaxis_progress_changed.emit(
                   f"Multi-axis: finished ({self._multi_point_count} points)"
                )
@@ -4923,11 +5314,12 @@ class MainWindow(QtWidgets.QMainWindow):
                   self._multi_sequence_output_dir = None
                   self._multi_sequence_base_path = None
                   self._multi_sequence_measurement_id = None
+                  self._multi_resume_output_id = None
                   if sequence_active:
                      self._close_multiaxis_sequence_saver()
 
       self.multi_thread = threading.Thread(target=worker, daemon=True)
-      self._multi_point_count = 0
+      self._multi_point_count = run_checkpoint.completed_points
       self.multiaxis_progress_changed.emit(f"Multi-axis: starting {phase.lower()}")
       self._multi_reserved = self._multiaxis_hardware(cfgs, selected_for_scan)
       self._set_measurement_state("Running", kind="Multi-Axis")
@@ -4971,6 +5363,9 @@ class MainWindow(QtWidgets.QMainWindow):
    # ----------------- multi-view camera scan -----------------
 
    def _start_multiview_scan(self) -> None:
+      if self._emergency_stop_latched:
+         self.statusBar().showMessage("Reset the Emergency Stop before starting a scan.", 5000)
+         return
       if self.multiview_thread is not None:
          return
 
@@ -5008,10 +5403,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
       # Build devices only if not already built or if previously released.
       if not self.devices_built or self.devices_released:
-         self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation = build_devices(self._config_path)
-         self._connect_detector_errors(self.det)
-         self.devices_built = True
-         self.devices_released = False
+         if not self._build_devices_now():
+            QtWidgets.QMessageBox.warning(
+               self,
+               "Multi View",
+               "Could not build the configured devices. Review the application log "
+               "and hardware configuration before retrying.",
+            )
+            return
 
          try:
             logger.info(
@@ -5430,6 +5829,13 @@ class MainWindow(QtWidgets.QMainWindow):
       self._save_image(img, meta)
 
    def _save_image(self, img, meta: dict):
+      checkpoint = getattr(self, "_multi_run_checkpoint", None)
+      checkpointed_multi = (
+         checkpoint is not None
+         and isinstance(meta, dict)
+         and meta.get("experiment") == "multi"
+      )
+
       # Convert non-JSON objects (e.g., ChannelConfig) to dicts
       def convert(obj):
          if hasattr(obj, "__dict__"):
@@ -5448,9 +5854,13 @@ class MainWindow(QtWidgets.QMainWindow):
       )
       if sequence_saver is not None:
          try:
+            if checkpointed_multi:
+               checkpoint.add_output_segment(sequence_saver.h5_path)
             sequence_saver.append_image(img, safe_meta)
          except Exception:
             logger.exception("Failed to save camera frame in multi-axis sequence file")
+            if checkpointed_multi:
+               raise
          return
 
       out_dir = None
@@ -5484,18 +5894,29 @@ class MainWindow(QtWidgets.QMainWindow):
             exp = str(exp or "camera")
             ts = time.strftime("%Y%m%d_%H%M%S")
             base_name = f"{ts}__camera__{exp}"
+            if self._multi_resume_output_id is not None:
+               base_name += f"__resume_{self._multi_resume_output_id}"
             self.image_saver = ImageH5Saver(out_dir, base_name=base_name, flush_every=1)
             self._image_saver_out_dir = out_dir
+            if checkpointed_multi:
+               checkpoint.add_output_segment(self.image_saver.h5_path)
          except Exception:
+            if checkpointed_multi:
+               logger.exception("Could not create camera output file for the active scan")
+               raise
             # If the HDF5 writer cannot be created, silently fall back to no-op.
             self.image_saver = None
             self._image_saver_out_dir = None
 
       saver = getattr(self, "image_saver", None)
       if saver is None:
+         if checkpointed_multi:
+            raise RuntimeError("Camera output file is unavailable for the active scan")
          return
       try:
          saver.append_image(img, safe_meta)
+         if checkpointed_multi:
+            checkpoint.add_output_segment(saver.h5_path)
       except Exception as e:
          # Avoid taking down acquisition for saving problems.
          # If frame shape changes mid-run, roll over to a new file and retry once.
@@ -5512,14 +5933,23 @@ class MainWindow(QtWidgets.QMainWindow):
                   exp = str(exp or "camera")
                   ts = time.strftime("%Y%m%d_%H%M%S")
                   base_name = f"{ts}__camera__{exp}"
+                  base_name += f"__rollover_{uuid.uuid4().hex[:8]}"
                   self.image_saver = ImageH5Saver(out_dir, base_name=base_name, flush_every=1)
                   self._image_saver_out_dir = out_dir
+                  if checkpointed_multi:
+                     checkpoint.add_output_segment(self.image_saver.h5_path)
                   self.image_saver.append_image(img, safe_meta)
                   return
                except Exception:
-                  pass
+                  if checkpointed_multi:
+                     logger.exception("Could not roll over camera output after a frame error")
+                     raise
          except Exception:
-            pass
+            if checkpointed_multi:
+               raise
+         if checkpointed_multi:
+            logger.exception("Could not save camera frame for the active scan")
+            raise
 
    def _on_detector_sample(self, *args):
       """Accept either (value, meta) or (detector_id, value, meta)."""
@@ -5855,28 +6285,19 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
          return False
 
-      if not self.devices_built or self.devices_released:
+      if not self.device_session.has_devices:
+         self.cam = None
+         self.stage = None
+         self.focus = None
+         self.light = None
+         self.fw = None
+         self.det = None
+         self.excitation = None
+         self.devices_built = False
+         self.devices_released = True
          return True
 
-      detectors = self.det if isinstance(self.det, list) else [self.det]
-      disconnect_errors = []
-      for dev in [self.cam, self.stage, self.focus, self.light, self.fw, self.excitation, *detectors]:
-         if dev is None:
-            continue
-         try:
-            dev.disconnect()
-         except Exception as exc:
-            disconnect_errors.append(f"{getattr(dev, 'name', type(dev).__name__)}: {exc}")
-            continue
-         reader = getattr(dev, "_thread", None)
-         if reader is not None and reader.is_alive():
-            disconnect_errors.append(
-               f"{getattr(dev, 'name', type(dev).__name__)}: serial reader did not stop"
-            )
-         if getattr(dev, "ser", None) is not None:
-            disconnect_errors.append(
-               f"{getattr(dev, 'name', type(dev).__name__)}: serial port is still open"
-            )
+      disconnect_errors = self.device_session.release()
 
       if disconnect_errors:
          message = "; ".join(disconnect_errors)
@@ -5908,26 +6329,47 @@ class MainWindow(QtWidgets.QMainWindow):
 
       Returns True if devices are built and ready, False on failure.
       """
-      if self.devices_built and not self.devices_released:
+      if (
+         self.devices_built
+         and not self.devices_released
+         and self.device_session.has_devices
+      ):
          return True
       try:
-         self.cam, self.stage, self.focus, self.light, self.fw, self.det, self.excitation = build_devices(self._config_path)
+         if self.device_session.has_devices:
+            release_errors = self.device_session.release()
+            if release_errors:
+               raise RuntimeError(
+                  "Could not release the previous device session: "
+                  + "; ".join(release_errors)
+               )
+         bundle = self.device_session.build(self._config_path)
+         built_devices = bundle.as_factory_result()
          # Ensure ComPort detectors are in their intended stream mode and
          # surface connection errors to the user.
-         self._set_comport_mode_for_all(self.det)
-         self._connect_detector_errors(self.det)
+         try:
+            self._set_comport_mode_for_all(built_devices[5])
+            self._connect_detector_errors(built_devices[5])
+         except Exception:
+            cleanup_errors = self.device_session.release()
+            if cleanup_errors:
+               logger.error("Device cleanup after startup setup failure was incomplete: %s", cleanup_errors)
+            raise
+         (
+            self.cam,
+            self.stage,
+            self.focus,
+            self.light,
+            self.fw,
+            self.det,
+            self.excitation,
+         ) = built_devices
          self.devices_built = True
          self.devices_released = False
          # Populate available detectors in multi-axis tab immediately so UI
          # dialogs (e.g. Add Axis) can list detectors before any run starts.
          try:
-            det_ids: list[str] = []
-            if isinstance(self.det, list):
-               for d in self.det:
-                  det_ids.append(getattr(d, "name", getattr(d, "port", "detector")))
-            else:
-               if self.det is not None:
-                  det_ids.append(getattr(self.det, "name", getattr(self.det, "port", "detector")))
+            det_ids = self._detector_ids_for_devices(self.det)
             if det_ids and hasattr(self, 'multi_tab'):
                try:
                   self.multi_tab.set_available_detectors(det_ids)
@@ -5951,7 +6393,7 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception:
          logger.exception("Failed to build devices from config %s", self._config_path)
          self.devices_built = False
-         self.devices_released = True
+         self.devices_released = not self.device_session.has_devices
          return False
 
    def load_hardware_config(self):
@@ -6006,26 +6448,6 @@ class MainWindow(QtWidgets.QMainWindow):
       # previous hardware config do not linger before re-registering below.
       try:
          self.live_tab.clear_detectors()
-      except Exception:
-         pass
-
-      # Refresh detector availability from the newly loaded hardware config.
-      try:
-         det_cfg = cfg.get("detector", []) if isinstance(cfg, dict) else []
-         available: list[str] = []
-         if isinstance(det_cfg, list):
-            for i, dc in enumerate(det_cfg):
-               if isinstance(dc, dict):
-                  available.append(dc.get("name") or dc.get("port") or f"detector{i + 1}")
-         elif isinstance(det_cfg, dict):
-            available.append(det_cfg.get("name") or det_cfg.get("port") or "detector")
-
-         if available:
-            self.multi_tab.set_available_detectors(available)
-            if hasattr(self.multi_tab, "set_selected_detectors"):
-               self.multi_tab.set_selected_detectors(list(available))
-            for det_id in available:
-               self.live_tab.register_detector(det_id)
       except Exception:
          pass
 
@@ -6135,14 +6557,7 @@ class MainWindow(QtWidgets.QMainWindow):
       # Restore detector list + selection from config and experiment
       try:
          cfg = load_config(self._config_path)
-         det_cfg = cfg.get("detector", [])
-         available: list[str] = []
-         if isinstance(det_cfg, list):
-            for i, dc in enumerate(det_cfg):
-               if isinstance(dc, dict):
-                  available.append(dc.get("name") or dc.get("port") or f"detector{i + 1}")
-         elif isinstance(det_cfg, dict):
-            available.append(det_cfg.get("name") or det_cfg.get("port") or "detector")
+         available = self._detector_ids_for_devices() or self._detector_ids_from_config(cfg)
 
          if available:
             self.multi_tab.set_available_detectors(available)
@@ -6156,6 +6571,8 @@ class MainWindow(QtWidgets.QMainWindow):
          # Empty list means "all detectors" (matches run behavior)
          if (not selected) and available:
             selected = list(available)
+         else:
+            selected = self._expand_detector_selections(selected, available)
 
          try:
             if hasattr(self.multi_tab, "set_selected_detectors"):
@@ -6281,19 +6698,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
       try:
          cfg = load_config(self._config_path)
-         det_cfg = cfg.get("detector", [])
-         available: list[str] = []
-         if isinstance(det_cfg, list):
-            for i, dc in enumerate(det_cfg):
-               if isinstance(dc, dict):
-                  available.append(dc.get("name") or dc.get("port") or f"detector{i + 1}")
-         elif isinstance(det_cfg, dict):
-            available.append(det_cfg.get("name") or det_cfg.get("port") or "detector")
+         available = self._detector_ids_for_devices() or self._detector_ids_from_config(cfg)
          if available:
             self.multi_tab.set_available_detectors(available)
          selected = (data.get("multiaxis") or {}).get("detectors") or []
          if (not selected) and available:
             selected = list(available)
+         else:
+            selected = self._expand_detector_selections(selected, available)
          if hasattr(self.multi_tab, "set_selected_detectors"):
             self.multi_tab.set_selected_detectors(selected)
          for det_id in selected:

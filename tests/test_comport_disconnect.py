@@ -32,6 +32,17 @@ class ComPortProtocolTests(unittest.TestCase):
         detector.product_id = 2
         self.assertEqual(detector.get_detector_ids(), ["COM_TEST CH1", "COM_TEST CH2"])
 
+    def test_configured_channel_count_exposes_dual_ids_before_firmware_detection(self):
+        detector = ComPort(port="COM_TEST", name="vm11", channel_count=2)
+        self.assertEqual(detector.get_detector_ids(), ["vm11 CH1", "vm11 CH2"])
+
+        detector.product_id = 1
+        self.assertEqual(detector.get_detector_ids(), ["vm11"])
+
+    def test_channel_count_must_be_supported(self):
+        with self.assertRaises(ValueError):
+            ComPort(port="COM_TEST", channel_count=3)
+
 
 class ComPortDisconnectTests(unittest.TestCase):
     def test_disconnect_flushes_and_closes_port_then_clears_parser_state(self):

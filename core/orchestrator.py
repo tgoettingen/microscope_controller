@@ -1,9 +1,13 @@
 from __future__ import annotations
 import time
+import logging
 from typing import Callable, Optional, Any
 
 from devices.base import Camera, StageXY, FocusZ, LightSource, FilterWheel, Detector
 from .experiment import ExperimentDefinition
+
+
+logger = logging.getLogger(__name__)
 
 
 ImageCallback = Callable[[Any, dict], None]
@@ -48,29 +52,51 @@ class Orchestrator:
         self._running = False
 
     def initialize(self) -> None:
-        for dev in [self.camera, self.stage, self.focus, self.light, self.filter_wheel] + self.detectors:
-            if dev is None:
-                continue
-            dev.connect()
-            dev.reset()
-        # connect async detector signals if available
-        for det in self.detectors:
-            try:
-                if hasattr(det, "sample_received"):
-                    det.sample_received.connect(self._on_detector_signal)
-            except Exception:
-                pass
-        # Streaming detectors (such as ComPort) need their reader started
-        # after the signal connection is installed so the first sample is not lost.
-        for det in self.detectors:
-            try:
+        devices = [
+            self.camera,
+            self.stage,
+            self.focus,
+            self.light,
+            self.filter_wheel,
+            *self.detectors,
+        ]
+        connected_devices = []
+        connected_signals = []
+        try:
+            for dev in devices:
+                if dev is None:
+                    continue
+                connected_devices.append(dev)
+                dev.connect()
+                dev.reset()
+
+            for det in self.detectors:
+                sample_received = getattr(det, "sample_received", None)
+                if sample_received is not None:
+                    connected_signals.append(sample_received)
+                    sample_received.connect(self._on_detector_signal)
+
+            # Start stream readers only after their callbacks are installed.
+            for det in self.detectors:
                 start = getattr(det, "start", None)
                 if callable(start):
                     start()
-            except Exception:
-                # Connection errors are handled by the device; initialization
-                # should still leave non-streaming detectors usable.
-                pass
+        except Exception:
+            logger.exception("Device initialization failed; releasing initialized hardware")
+            for signal in reversed(connected_signals):
+                try:
+                    signal.disconnect(self._on_detector_signal)
+                except Exception:
+                    logger.exception("Could not disconnect detector sample callback")
+            for dev in reversed(connected_devices):
+                try:
+                    dev.disconnect()
+                except Exception:
+                    logger.exception(
+                        "Could not release device %s after initialization failure",
+                        getattr(dev, "name", type(dev).__name__),
+                    )
+            raise
 
     def shutdown(self, disconnect_devices: bool = True) -> None:
         if disconnect_devices:
@@ -80,14 +106,20 @@ class Orchestrator:
                 try:
                     dev.disconnect()
                 except Exception:
-                    pass
+                    logger.exception(
+                        "Could not disconnect device %s",
+                        getattr(dev, "name", type(dev).__name__),
+                    )
         # disconnect signals
         for det in self.detectors:
             try:
                 if hasattr(det, "sample_received"):
                     det.sample_received.disconnect(self._on_detector_signal)
             except Exception:
-                pass
+                logger.exception(
+                    "Could not disconnect detector sample callback for %s",
+                    getattr(det, "name", type(det).__name__),
+                )
 
     def stop(self) -> None:
         self._running = False

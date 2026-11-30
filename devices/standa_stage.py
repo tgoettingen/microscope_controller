@@ -74,6 +74,8 @@ class StandaAxis(SingleAxis):
             self.max_acceleration,
             self.max_deceleration,
          )
+      if self.dev is None:
+         raise RuntimeError(f"Could not connect Standa axis on {self.com_port}")
    
    def disconnect(self):
       self.stop()
@@ -96,11 +98,7 @@ class StandaAxis(SingleAxis):
       except Exception:
          pass
       if self.dev is None:
-         if self.com_port is not None:
-            try:
-               self.__init__(self.com_port)
-            except:
-               raise RuntimeError("Axis not available")
+         self.connect()
       
       try:
          self.dev.move_by(int(delta))
@@ -141,6 +139,7 @@ class StandaAxis(SingleAxis):
          pass
       # Like simulated stage, directly set the target position
       # and let the hardware handle the relative movement
+      self.connect()
       cur = self.get_position()
       delta = target - cur
       logger.info(f"StandaAxis move_to: target={target}, current={cur}, delta={delta}")
@@ -151,11 +150,8 @@ class StandaAxis(SingleAxis):
 
    def get_position(self) -> float:
       if self.dev is None:
-            return self.pos
-      try:
-            self.pos = self.dev.get_position()
-      except Exception:
-            pass
+         raise RuntimeError(f"Standa axis on {self.com_port} is not connected")
+      self.pos = self.dev.get_position()
       return self.pos
 
    def stop(self):
@@ -181,13 +177,22 @@ class StandaStageXY:
       self.x = StandaAxis(
          com_x, x_max_velocity, x_max_acceleration, x_max_deceleration
       )
-      self.y = StandaAxis(
-         com_y, y_max_velocity, y_max_acceleration, y_max_deceleration
-      )
+      try:
+         self.y = StandaAxis(
+            com_y, y_max_velocity, y_max_acceleration, y_max_deceleration
+         )
+      except Exception:
+         self.x.disconnect()
+         raise
       self._motion_lock = threading.RLock()
 
    def connect(self):
-      pass
+      self.x.connect()
+      try:
+         self.y.connect()
+      except Exception:
+         self.x.disconnect()
+         raise
    
    def disconnect(self):
       with self._motion_lock:

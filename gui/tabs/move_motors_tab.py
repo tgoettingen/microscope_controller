@@ -375,6 +375,7 @@ class StageControlTab(QtWidgets.QWidget):
         self.stage = stage
         self.focus = focus
         self.config_path = config_path
+        self._emergency_stopped = False
         self._is_live_mode = False  # Default: live mode OFF
         self._is_dragging = False  # Track dragging state
         self._is_moving = False
@@ -446,6 +447,9 @@ class StageControlTab(QtWidgets.QWidget):
                     if 'scaling' in focus_cfg:
                         self.focus_config['scale'] = focus_cfg['scaling'].get('scale', 1.0)
                         self.focus_config['offset'] = focus_cfg['scaling'].get('offset', 0.0)
+                    if 'range' in focus_cfg:
+                        self.focus_config['min'] = focus_cfg['range'].get('z_min')
+                        self.focus_config['max'] = focus_cfg['range'].get('z_max')
             
             except Exception as e:
                 print(f"Error loading config: {e}")
@@ -500,16 +504,18 @@ class StageControlTab(QtWidgets.QWidget):
         main_controls_layout.setObjectName("main_controls_layout")
         main_controls_layout.setSpacing(10)
         
-        # XY Position section - use layout directly, no GroupBox
+        # XY Position panel
+        xy_group = QtWidgets.QGroupBox("XY Position")
+        self.xy_group = xy_group
+        xy_group.setStyleSheet("QGroupBox { font-weight: bold; }")
+        xy_group_layout = QtWidgets.QVBoxLayout(xy_group)
+        xy_group_layout.setSpacing(2)
+        xy_group_layout.setContentsMargins(8, 8, 8, 8)
+
         xy_container = QtWidgets.QWidget()
         xy_layout = QtWidgets.QVBoxLayout(xy_container)
         xy_layout.setSpacing(2)
         xy_layout.setContentsMargins(0, 0, 0, 0)
-        
-        # XY label
-        xy_label = QtWidgets.QLabel("XY Position")
-        xy_label.setStyleSheet("font-weight: bold; font-size: 11px;")
-        xy_layout.addWidget(xy_label)
         
         # XY controls grid
         xy_grid = QtWidgets.QGridLayout()
@@ -649,13 +655,15 @@ class StageControlTab(QtWidgets.QWidget):
         xy_grid.setRowStretch(4, 0)  # X label/spinbox - fixed height
         
         xy_layout.addLayout(xy_grid)
-        main_controls_layout.addWidget(xy_container)
+        xy_group_layout.addWidget(xy_container)
+        main_controls_layout.addWidget(xy_group)
         
         # Store reference to xy container for later updates
         self.xy_container = xy_container
         
-        # Right side: Z Focus control with vertical slider
-        z_group = QtWidgets.QGroupBox("Z Focus")
+        # Z Position panel
+        z_group = QtWidgets.QGroupBox("Z Position")
+        self.z_group = z_group
         z_group.setStyleSheet("QGroupBox { font-weight: bold; }")
         z_layout = QtWidgets.QVBoxLayout()
         z_layout.setSpacing(5)
@@ -892,6 +900,8 @@ class StageControlTab(QtWidgets.QWidget):
     
     def _move_to_position_xy(self, x, y):
         """Move stage to specific X,Y position in a separate thread."""
+        if self._emergency_stopped:
+            return
         try:
             # Check if we're using ScaledStageXY
             from devices.scaled import ScaledStageXY
@@ -957,6 +967,8 @@ class StageControlTab(QtWidgets.QWidget):
         self._active_xy_target = None
         pending_target = self._pending_xy_target
         self._pending_xy_target = None
+        if self._emergency_stopped:
+            return
         if succeeded:
             if pending_target is None:
                 self._move_complete.emit(x_real, y_real)
@@ -1361,6 +1373,8 @@ class StageControlTab(QtWidgets.QWidget):
         
     def _move_to_position(self):
         """Move stage and focus to the specified positions using real units in a separate thread."""
+        if self._emergency_stopped:
+            return
         try:
             # Check if devices are available
             if self.stage is None and self.focus is None:
@@ -1393,10 +1407,10 @@ class StageControlTab(QtWidgets.QWidget):
     def _move_stage_focus_thread(self, x_steps, y_steps, z_steps, x_real, y_real, z_real):
         """Thread function to move stage and focus."""
         try:
-            if self.stage and hasattr(self.stage, 'move_to'):
+            if not self._emergency_stopped and self.stage and hasattr(self.stage, 'move_to'):
                 self.stage.move_to(x_steps, y_steps)
                 
-            if self.focus and hasattr(self.focus, 'move_to'):
+            if not self._emergency_stopped and self.focus and hasattr(self.focus, 'move_to'):
                 self.focus.move_to(z_steps)
                 
             # Emit completion signal with target position
@@ -1444,15 +1458,22 @@ class StageControlTab(QtWidgets.QWidget):
     def _move_focus_thread(self, z_target, z_real):
         """Thread function to move focus."""
         try:
+            if self._emergency_stopped:
+                return
             print(f"[DEBUG] _move_focus_thread: Moving focus to Z={z_target}")
             self.focus.move_to(z_target)
             print(f"[DEBUG] _move_focus_thread: Focus move completed")
         except Exception as e:
             print(f"Error in focus movement thread: {e}")
         finally:
-            # Emit completion signal with target position
-            print(f"[DEBUG] _move_focus_thread: Emitting focus_move_complete with Z={z_real}")
-            self._focus_move_complete.emit(z_real)
+            if not self._emergency_stopped:
+                self._focus_move_complete.emit(z_real)
+
+    def set_emergency_stopped(self, stopped: bool) -> None:
+        self._emergency_stopped = bool(stopped)
+        if self._emergency_stopped:
+            self._pending_xy_target = None
+        self.setEnabled(not self._emergency_stopped)
     
     @pyqtSlot()
     def _refresh_position(self):
@@ -1467,40 +1488,50 @@ class StageControlTab(QtWidgets.QWidget):
         print(f"DEBUG: Stage has move_to: {hasattr(stage, 'move_to')}")
         
         self.stage = stage
-        
-        # Update position block limits based on actual stage capabilities
-        try:
-            caps = stage.get_capabilities() if hasattr(stage, 'get_capabilities') else {}
-            if isinstance(caps, dict) and 'range' in caps:
-                rng = caps['range']
-                if isinstance(rng, dict):
-                    x_min = rng.get('x', (0, 100))[0] if 'x' in rng else self.stage_config.get('x_min', 0)
-                    x_max = rng.get('x', (0, 100))[1] if 'x' in rng else self.stage_config.get('x_max', 100)
-                    y_min = rng.get('y', (0, 100))[0] if 'y' in rng else self.stage_config.get('y_min', 0)
-                    y_max = rng.get('y', (0, 100))[1] if 'y' in rng else self.stage_config.get('y_max', 100)
-                    
-                    print(f"DEBUG: Updating position block limits from capabilities: X[{x_min}, {x_max}], Y[{y_min}, {y_max}]")
-                    if hasattr(self, 'position_block'):
-                        self.position_block.set_limits(x_min, x_max, y_min, y_max)
-                        # Update stage config to match actual capabilities
-                        self.stage_config['x_min'] = x_min
-                        self.stage_config['x_max'] = x_max
-                        self.stage_config['y_min'] = y_min
-                        self.stage_config['y_max'] = y_max
-                        self._update_slider_limits()
-        except Exception as e:
-            print(f"DEBUG: Failed to update position block limits: {e}")
+        self._apply_stage_limits_from_capabilities()
         
         self._update_device_status()
         # Immediately refresh position after loading hardware
         self._refresh_position()
+
+    def _apply_stage_limits_from_capabilities(self):
+        if self.stage is None or not hasattr(self.stage, 'get_capabilities'):
+            return
+        try:
+            capabilities = self.stage.get_capabilities()
+            ranges = capabilities.get('range') if isinstance(capabilities, dict) else None
+            if not isinstance(ranges, dict):
+                return
+            for axis, minimum_key, maximum_key in (
+                ('x', 'x_min', 'x_max'),
+                ('y', 'y_min', 'y_max'),
+            ):
+                axis_range = ranges.get(axis)
+                if axis_range is not None:
+                    self.stage_config[minimum_key], self.stage_config[maximum_key] = axis_range
+            self._update_slider_limits()
+        except Exception:
+            logger.exception("Could not load stage travel limits from device capabilities")
     
     def set_focus(self, focus: FocusZ):
         """Set the focus device and refresh position."""
         self.focus = focus
+        self._apply_focus_limits_from_capabilities()
+        self._update_slider_limits()
         self._update_device_status()
         # Immediately refresh position after loading hardware
         self._refresh_position()
+
+    def _apply_focus_limits_from_capabilities(self):
+        if self.focus is None or not hasattr(self.focus, 'get_capabilities'):
+            return
+        try:
+            capabilities = self.focus.get_capabilities()
+            z_range = capabilities.get('range', {}).get('z') if isinstance(capabilities, dict) else None
+            if z_range is not None:
+                self.focus_config['min'], self.focus_config['max'] = z_range
+        except Exception:
+            logger.exception("Could not load focus travel limits from device capabilities")
     
     def _update_device_status(self):
         """Update device status indicator and enable/disable controls."""
@@ -1527,6 +1558,8 @@ class StageControlTab(QtWidgets.QWidget):
         """Set the config file path and reload configuration."""
         self.config_path = config_path
         self._load_config()
+        self._apply_stage_limits_from_capabilities()
+        self._apply_focus_limits_from_capabilities()
         self._update_slider_limits()
         # Refresh position after config reload to ensure display is correct
         self._refresh_position()

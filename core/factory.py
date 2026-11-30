@@ -36,7 +36,13 @@ from devices.multimeter import Multimeter
 from devices.standa_stage import StandaStageXY
 from devices.simulated import SimulatedCamera, SimulatedDetector, SimulatedFilterWheel, SimulatedLight, SimulatedFocus, SimulatedStageXY
 from devices.voltage_meter_comport import ComPort
-from devices.scaled import ScaledStageXY, ScaledFocusZ, ScaledLightSource
+from devices.scaled import (
+    ScaledStageXY,
+    ScaledFocusZ,
+    ScaledLightSource,
+    intersect_ranges,
+    raw_position_range_to_logical,
+)
 from devices.excitation_device import ExcitationDevice, SimulatedExcitationDevice
 from devices.motor_specs import (
     CATALOGUE as MOTOR_SPEC_CATALOGUE,
@@ -88,6 +94,7 @@ def _ensure_scaling_blocks(cfg: dict) -> tuple[dict, bool]:
     focus = cfg.get("focus")
     if isinstance(focus, dict):
         _ensure(focus, "scaling", {"scale": 1.0, "offset": 0.0})
+        _ensure(focus, "range", {"z_min": None, "z_max": None})
         _ensure(focus, "motors", {
             "z": {"motor_spec_id": None, "operating_limits": None},
         })
@@ -132,6 +139,7 @@ def load_config(path="config/default_devices.json"):
             "focus": {
                 "type": "simulated",
                 "scaling": {"scale": 1.0, "offset": 0.0},
+                "range": {"z_min": None, "z_max": None},
                 "motors": {
                     "z": {"motor_spec_id": "sim_focus_z", "operating_limits": None},
                 },
@@ -215,7 +223,73 @@ def _merged_motor_limits(
     return pruned or None
 
 
+def _logical_motor_limits(
+    motor_limits: dict | None,
+    device_type: str,
+    axis_role: str,
+    motor_cfg: dict | None,
+    *,
+    scale: float,
+    offset: float,
+) -> dict | None:
+    """Convert catalogue travel steps to logical units and apply user limits."""
+    limits = dict(motor_limits or {})
+    motor_cfg = motor_cfg if isinstance(motor_cfg, dict) else {}
+    spec_id = motor_cfg.get("motor_spec_id")
+    spec = _get_motor_spec(str(spec_id)) if spec_id else None
+    if spec is None:
+        spec = _default_motor_spec_for(str(device_type or ""), str(axis_role or ""))
+
+    raw_range = spec.travel_range_steps if spec is not None else (None, None)
+    position_range = raw_position_range_to_logical(raw_range, scale, offset)
+
+    operating_limits = motor_cfg.get("operating_limits")
+    configured_range = (
+        operating_limits.get("position")
+        if isinstance(operating_limits, dict) else None
+    )
+    if configured_range is not None:
+        if not isinstance(configured_range, (tuple, list)) or len(configured_range) != 2:
+            raise ValueError(f"{axis_role} position limit must be a two-value range")
+        configured_range = tuple(
+            None if value is None else float(value) for value in configured_range
+        )
+        position_range = intersect_ranges(position_range, configured_range)
+
+    if position_range != (None, None):
+        limits["position"] = position_range
+    else:
+        limits.pop("position", None)
+    return limits or None
+
+
 def build_devices(config_path="config/default_devices.json"):
+    resources = []
+    try:
+        return _build_devices(config_path, resources)
+    except Exception:
+        for device in reversed(resources):
+            try:
+                disconnect = getattr(device, "disconnect", None)
+            except Exception:
+                logger.exception(
+                    "Could not access disconnect for partially constructed device %s",
+                    type(device).__name__,
+                )
+                continue
+            if not callable(disconnect):
+                continue
+            try:
+                disconnect()
+            except Exception:
+                logger.exception(
+                    "Could not release partially constructed device %s",
+                    getattr(device, "name", type(device).__name__),
+                )
+        raise
+
+
+def _build_devices(config_path, resources):
     try:
         logger.info("Building devices (config=%s)", os.path.abspath(config_path))
     except Exception:
@@ -243,13 +317,16 @@ def build_devices(config_path="config/default_devices.json"):
     else:
         stage = SimulatedStageXY()
         stage_type_for_motor = "simulated"
+    resources.append(stage)
 
     # apply stage scaling if configured
     try:
         sc = stage_cfg.get("scaling") if isinstance(stage_cfg, dict) else None
         motors_cfg = stage_cfg.get("motors") if isinstance(stage_cfg, dict) else None
-        mx = _merged_motor_limits(stage_type_for_motor, "stage_x", motors_cfg.get("x") if isinstance(motors_cfg, dict) else None) if isinstance(motors_cfg, dict) else _merged_motor_limits(stage_type_for_motor, "stage_x", None)
-        my = _merged_motor_limits(stage_type_for_motor, "stage_y", motors_cfg.get("y") if isinstance(motors_cfg, dict) else None) if isinstance(motors_cfg, dict) else _merged_motor_limits(stage_type_for_motor, "stage_y", None)
+        x_motor_cfg = motors_cfg.get("x") if isinstance(motors_cfg, dict) else None
+        y_motor_cfg = motors_cfg.get("y") if isinstance(motors_cfg, dict) else None
+        mx = _merged_motor_limits(stage_type_for_motor, "stage_x", x_motor_cfg)
+        my = _merged_motor_limits(stage_type_for_motor, "stage_y", y_motor_cfg)
 
         if isinstance(sc, dict):
             xs = float(sc.get("x_scale", 1.0))
@@ -258,6 +335,12 @@ def build_devices(config_path="config/default_devices.json"):
             yo = float(sc.get("y_offset", 0.0))
         else:
             xs, xo, ys, yo = 1.0, 0.0, 1.0, 0.0
+        mx = _logical_motor_limits(
+            mx, stage_type_for_motor, "stage_x", x_motor_cfg, scale=xs, offset=xo
+        )
+        my = _logical_motor_limits(
+            my, stage_type_for_motor, "stage_y", y_motor_cfg, scale=ys, offset=yo
+        )
         # read optional range block from config (soft user travel limits)
         rc = stage_cfg.get("range") if isinstance(stage_cfg, dict) else None
         x_min = x_max = y_min = y_max = None
@@ -265,10 +348,7 @@ def build_devices(config_path="config/default_devices.json"):
             def _as_float_or_none(v):
                 if v is None:
                     return None
-                try:
-                    return float(v)
-                except Exception:
-                    return None
+                return float(v)
             x_min = _as_float_or_none(rc.get("x_min"))
             x_max = _as_float_or_none(rc.get("x_max"))
             y_min = _as_float_or_none(rc.get("y_min"))
@@ -284,8 +364,9 @@ def build_devices(config_path="config/default_devices.json"):
                 motor_limits_x=mx,
                 motor_limits_y=my,
             )
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to wrap stage with scaling/motor limits")
+        raise RuntimeError("Failed to configure stage scaling and motion limits") from exc
 
     # Focus
     focus_cfg = cfg.get("focus", {"type": "simulated"})
@@ -294,6 +375,7 @@ def build_devices(config_path="config/default_devices.json"):
         focus = SimulatedFocus()
     else:
         focus = SimulatedFocus()  # default
+    resources.append(focus)
 
     # apply focus scaling + motor limits if configured
     try:
@@ -305,10 +387,22 @@ def build_devices(config_path="config/default_devices.json"):
             else _merged_motor_limits(str(focus_type or "simulated"), "focus_z", None)
         s = float(sc.get("scale", 1.0)) if isinstance(sc, dict) else 1.0
         o = float(sc.get("offset", 0.0)) if isinstance(sc, dict) else 0.0
-        if s != 1.0 or o != 0.0 or mz is not None:
-            focus = ScaledFocusZ(focus, scale=s, offset=o, motor_limits=mz)
-    except Exception:
+        z_range_cfg = focus_cfg.get("range") if isinstance(focus_cfg, dict) else None
+        z_min = z_range_cfg.get("z_min") if isinstance(z_range_cfg, dict) else None
+        z_max = z_range_cfg.get("z_max") if isinstance(z_range_cfg, dict) else None
+        z_range = (z_min, z_max) if z_min is not None or z_max is not None else None
+        z_motor_cfg = motors_cfg.get("z") if isinstance(motors_cfg, dict) else None
+        mz = _logical_motor_limits(
+            mz, str(focus_type or "simulated"), "focus_z", z_motor_cfg,
+            scale=s, offset=o,
+        )
+        if s != 1.0 or o != 0.0 or mz is not None or z_range is not None:
+            focus = ScaledFocusZ(
+                focus, scale=s, offset=o, z_range=z_range, motor_limits=mz
+            )
+    except Exception as exc:
         logger.exception("Failed to wrap focus with scaling/motor limits")
+        raise RuntimeError("Failed to configure focus scaling and motion limits") from exc
 
     # Camera
     camera_cfg = cfg.get("camera", {"type": "simulated"})
@@ -316,6 +410,7 @@ def build_devices(config_path="config/default_devices.json"):
         camera = SimulatedCamera()
     else:
         camera = SimulatedCamera()  # default
+    resources.append(camera)
 
     # Light
     light_cfg = cfg.get("light", {"type": "simulated"})
@@ -323,6 +418,7 @@ def build_devices(config_path="config/default_devices.json"):
         light = SimulatedLight()
     else:
         light = SimulatedLight()  # default
+    resources.append(light)
 
     # apply light scaling if configured
     try:
@@ -341,6 +437,7 @@ def build_devices(config_path="config/default_devices.json"):
         fw = SimulatedFilterWheel()
     else:
         fw = SimulatedFilterWheel()  # default
+    resources.append(fw)
 
     # Detector
     detector_cfg = cfg.get("detector", {"type": "simulated"})
@@ -350,6 +447,7 @@ def build_devices(config_path="config/default_devices.json"):
         for idx, dc in enumerate(detector_cfg):
             if dc.get("type") == "simulated":
                 d = SimulatedDetector()
+                resources.append(d)
                 d.set_scale(dc.get("scale", 1.0), dc.get("offset", 0.0))
             elif dc.get("type") in ("ComPort", "voltage_comport", "serial_voltage"):
                 # build a ComPort detector
@@ -370,7 +468,9 @@ def build_devices(config_path="config/default_devices.json"):
                     frame_header=dc.get("frame_header", "0A01"),
                     frame_trailer=dc.get("frame_trailer", "010A"),
                     overflow_policy=dc.get("overflow_policy", "overwrite"),
+                    channel_count=dc.get("channel_count"),
                 )
+                resources.append(d)
                 # set optional scale/offset
                 d.set_scale(dc.get("scale", 1000.0), dc.get("offset", 0.0))
             elif dc.get("type") == "Multimeter":
@@ -380,6 +480,7 @@ def build_devices(config_path="config/default_devices.json"):
                     name=dc.get("name"),
                     mode=dc.get("mode", "volt_dc"),
                 )
+                resources.append(d)
                 try:
                     d.set_scale(dc.get("scale", 1.0), dc.get("offset", 0.0))
                 except Exception:
@@ -403,6 +504,7 @@ def build_devices(config_path="config/default_devices.json"):
     else:
         if detector_cfg.get("type") == "simulated":
             detector = SimulatedDetector()
+            resources.append(detector)
             detector.set_scale(detector_cfg.get("scale", 1.0), detector_cfg.get("offset", 0.0))
         elif detector_cfg.get("type") in ("comport", "voltage_comport", "serial_voltage"):
             detector = ComPort(
@@ -418,7 +520,9 @@ def build_devices(config_path="config/default_devices.json"):
                 frame_header=detector_cfg.get("frame_header", "0A01"),
                 frame_trailer=detector_cfg.get("frame_trailer", "010A"),
                 overflow_policy=detector_cfg.get("overflow_policy", "overwrite"),
+                channel_count=detector_cfg.get("channel_count"),
             )
+            resources.append(detector)
             detector.set_scale(detector_cfg.get("scale", 1.0), detector_cfg.get("offset", 0.0))
         elif detector_cfg.get("type") == "Multimeter":
             detector = Multimeter(
@@ -427,6 +531,7 @@ def build_devices(config_path="config/default_devices.json"):
                 name=detector_cfg.get("name"),
                 mode=detector_cfg.get("mode", "volt_dc"),
             )
+            resources.append(detector)
             try:
                 detector.set_scale(detector_cfg.get("scale", 1.0), detector_cfg.get("offset", 0.0))
             except Exception:
@@ -444,49 +549,44 @@ def build_devices(config_path="config/default_devices.json"):
 
     # Excitation source(s) - support single or multiple
     excitation_cfg = cfg.get("excitation")
-    if excitation_cfg:
-        if isinstance(excitation_cfg, list):
-            # Multiple excitation devices
-            excitation = []
-            for exc_cfg in excitation_cfg:
-                if isinstance(exc_cfg, dict):
-                    exc_type = exc_cfg.get("type", "simulated")
-                    exc_name = exc_cfg.get("name", f"excitation_{len(excitation)}")
-                    if exc_type == "ExcitationDevice":
-                        simulate = exc_cfg.get("simulate", False)
-                        if simulate:
-                            exc_device = SimulatedExcitationDevice(name=exc_name)
-                        else:
-                            exc_device = ExcitationDevice(
-                                name=exc_name,
-                                port=exc_cfg.get("port"),
-                                channel=exc_cfg.get("channel", 0),
-                                simulate=False
-                            )
-                    else:
-                        exc_device = SimulatedExcitationDevice(name=exc_name)
-                    excitation.append(exc_device)
-        elif isinstance(excitation_cfg, dict):
-            # Single excitation device
-            excitation_type = excitation_cfg.get("type", "simulated")
-            if excitation_type == "ExcitationDevice":
-                simulate = excitation_cfg.get("simulate", False)
-                if simulate:
-                    excitation = SimulatedExcitationDevice(name="excitation")
-                else:
-                    excitation = ExcitationDevice(
-                        name="excitation",
-                        port=excitation_cfg.get("port"),
-                        channel=excitation_cfg.get("channel", 0),
-                        simulate=False
-                    )
+    if isinstance(excitation_cfg, list) and not excitation_cfg:
+        excitation = SimulatedExcitationDevice(name="excitation")
+        resources.append(excitation)
+    elif isinstance(excitation_cfg, list):
+        excitation = []
+        for exc_cfg in excitation_cfg:
+            if not isinstance(exc_cfg, dict):
+                raise ValueError("Each excitation device configuration must be an object")
+            exc_type = exc_cfg.get("type", "simulated")
+            exc_name = exc_cfg.get("name", f"excitation_{len(excitation)}")
+            if exc_type == "ExcitationDevice" and not exc_cfg.get("simulate", False):
+                exc_device = ExcitationDevice(
+                    name=exc_name,
+                    port=exc_cfg.get("port"),
+                    channel=exc_cfg.get("channel", 0),
+                    simulate=False,
+                )
             else:
-                # Any other type (including "simulated") uses simulated device
-                excitation = SimulatedExcitationDevice(name="excitation")
+                exc_device = SimulatedExcitationDevice(name=exc_name)
+            resources.append(exc_device)
+            excitation.append(exc_device)
+    elif isinstance(excitation_cfg, dict):
+        if (
+            excitation_cfg.get("type") == "ExcitationDevice"
+            and not excitation_cfg.get("simulate", False)
+        ):
+            excitation = ExcitationDevice(
+                name="excitation",
+                port=excitation_cfg.get("port"),
+                channel=excitation_cfg.get("channel", 0),
+                simulate=False,
+            )
         else:
             excitation = SimulatedExcitationDevice(name="excitation")
+        resources.append(excitation)
     else:
         excitation = SimulatedExcitationDevice(name="excitation")
+        resources.append(excitation)
 
     try:
         det_count = len(detector) if isinstance(detector, list) else (1 if detector is not None else 0)

@@ -92,6 +92,15 @@ class StageControlResponsivenessTests(unittest.TestCase):
         self.assertEqual(tab.current_y_label.text(), "4.2")
         tab.close()
 
+    def test_xy_and_z_controls_are_in_separate_position_panels(self):
+        tab = StageControlTab()
+
+        self.assertEqual(tab.xy_group.title(), "XY Position")
+        self.assertEqual(tab.z_group.title(), "Z Position")
+        self.assertTrue(tab.xy_group.isAncestorOf(tab.position_block))
+        self.assertTrue(tab.z_group.isAncestorOf(tab.z_slider))
+        tab.close()
+
     def test_status_bar_refresh_reads_hardware_off_the_ui_thread(self):
         stage = _SlowStage()
         window = _StatusPollHarness(stage)

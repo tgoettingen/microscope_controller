@@ -36,6 +36,10 @@
         "motor_spec_id": null,
         "operating_limits": null
       }
+    },
+    "range": {
+      "z_min": null,
+      "z_max": null
     }
   },
   "camera": {

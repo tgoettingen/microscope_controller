@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Optional, Tuple, Dict, Mapping
 
 
@@ -24,7 +25,7 @@ LIMIT_KEYS = (
 
 
 def _merge_motor_limits(
-    base: Mapping | None, override: Mapping | None
+    base: Mapping | None, override: Mapping | None = None
 ) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
     """Merge two motor-limits mappings (override wins on a per-key basis).
 
@@ -67,9 +68,11 @@ def _check_range(
 ) -> None:
     """Raise ``ValueError`` if ``value`` falls outside ``rng``."""
     lo, hi = rng
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError(f"{axis_label} {value_label} must be finite")
     if lo is None and hi is None:
         return
-    v = float(value)
     if lo is not None and v < lo:
         raise ValueError(
             f"{axis_label} {value_label}={v:.6g} is below the minimum allowed "
@@ -80,6 +83,73 @@ def _check_range(
             f"{axis_label} {value_label}={v:.6g} is above the maximum allowed "
             f"limit {hi:.6g}"
         )
+
+
+def intersect_ranges(
+    first: Tuple[Optional[float], Optional[float]],
+    second: Tuple[Optional[float], Optional[float]],
+) -> Tuple[Optional[float], Optional[float]]:
+    """Return the overlap of two ranges, raising if they do not overlap."""
+    bounds = []
+    for pair in (first, second):
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError("Motion limits must be two-value ranges")
+        normalised = []
+        for value in pair:
+            if value is None:
+                normalised.append(None)
+                continue
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("Motion limits must be finite")
+            normalised.append(number)
+        bounds.append(normalised)
+    (first_min, first_max), (second_min, second_max) = bounds
+    if first_min is None:
+        lower = second_min
+    elif second_min is None:
+        lower = first_min
+    else:
+        lower = max(first_min, second_min)
+    if first_max is None:
+        upper = second_max
+    elif second_max is None:
+        upper = first_max
+    else:
+        upper = min(first_max, second_max)
+    if lower is not None and upper is not None and lower > upper:
+        raise ValueError(f"Motion limits do not overlap: {first!r} and {second!r}")
+    return lower, upper
+
+
+def raw_position_range_to_logical(
+    position_range: Tuple[Optional[float], Optional[float]],
+    scale: float,
+    offset: float,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Convert raw hardware position limits to logical coordinates."""
+    scale = float(scale)
+    offset = float(offset)
+    _validate_scale(scale, offset)
+
+    raw_min, raw_max = intersect_ranges((None, None), position_range)
+    lower_raw = -math.inf if raw_min is None else float(raw_min)
+    upper_raw = math.inf if raw_max is None else float(raw_max)
+    logical_bounds = sorted(
+        ((lower_raw - offset) / scale, (upper_raw - offset) / scale)
+    )
+    logical_min, logical_max = logical_bounds
+    return (
+        None if not math.isfinite(logical_min) else logical_min,
+        None if not math.isfinite(logical_max) else logical_max,
+    )
+
+
+def _validate_scale(scale: float, offset: float) -> None:
+    if not math.isfinite(float(scale)) or float(scale) == 0:
+        raise ValueError("Motion scaling must be finite and non-zero")
+    if not math.isfinite(float(offset)):
+        raise ValueError("Motion offset must be finite")
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +197,8 @@ class ScaledStageXY:
         self.x_offset = float(x_offset)
         self.y_scale = float(y_scale)
         self.y_offset = float(y_offset)
+        _validate_scale(self.x_scale, self.x_offset)
+        _validate_scale(self.y_scale, self.y_offset)
 
         def _normalise(r):
             if r is None:
@@ -151,8 +223,16 @@ class ScaledStageXY:
         x_override = {"position": _normalise(x_range)} if x_range is not None else None
         y_override = {"position": _normalise(y_range)} if y_range is not None else None
 
-        self._x_limits = _merge_motor_limits(motor_limits_x, x_override)
-        self._y_limits = _merge_motor_limits(motor_limits_y, y_override)
+        self._x_limits = _merge_motor_limits(motor_limits_x)
+        self._y_limits = _merge_motor_limits(motor_limits_y)
+        if x_override is not None:
+            self._x_limits["position"] = intersect_ranges(
+                self._x_limits["position"], x_override["position"]
+            )
+        if y_override is not None:
+            self._y_limits["position"] = intersect_ranges(
+                self._y_limits["position"], y_override["position"]
+            )
 
         # Keep the legacy x_range / y_range attributes read by callers.
         self.x_range: Tuple[Optional[float], Optional[float]] = self._x_limits["position"]
@@ -226,6 +306,8 @@ class ScaledStageXY:
         # Position
         lo, hi = limits.get("position", (None, None))
         v = float(value)
+        if not math.isfinite(v):
+            raise ValueError(f"Stage {axis_name} position must be finite")
         if lo is not None and v < lo:
             raise ValueError(
                 f"Stage {axis_name}={v:.6g} is below minimum allowed limit {lo:.6g}"
@@ -300,6 +382,10 @@ class ScaledStageXY:
             rng["x"] = (self.x_range[0], self.x_range[1])
         if self.y_range != (None, None):
             rng["y"] = (self.y_range[0], self.y_range[1])
+        if self._x_limits["position"] != (None, None):
+            rng["x"] = self._x_limits["position"]
+        if self._y_limits["position"] != (None, None):
+            rng["y"] = self._y_limits["position"]
         if rng:
             caps["range"] = rng
         # Motor limits
@@ -343,6 +429,7 @@ class ScaledFocusZ:
         self._focus = focus
         self.scale = float(scale)
         self.offset = float(offset)
+        _validate_scale(self.scale, self.offset)
 
         def _normalise(r):
             if r is None:
@@ -358,8 +445,11 @@ class ScaledFocusZ:
 
             return (_f(lo), _f(hi))
 
-        base = {"position": _normalise(z_range)} if z_range is not None else None
-        self._limits = _merge_motor_limits(base, motor_limits)
+        self._limits = _merge_motor_limits(motor_limits)
+        if z_range is not None:
+            self._limits["position"] = intersect_ranges(
+                self._limits["position"], _normalise(z_range)
+            )
         self.z_range: Tuple[Optional[float], Optional[float]] = self._limits["position"]
 
         self._op: Dict[str, Optional[float]] = {
@@ -407,6 +497,8 @@ class ScaledFocusZ:
     ) -> None:
         lo, hi = limits.get("position", (None, None))
         v = float(value)
+        if not math.isfinite(v):
+            raise ValueError("Focus Z position must be finite")
         if lo is not None and v < lo:
             raise ValueError(
                 f"Focus Z={v:.6g} is below minimum allowed limit {lo:.6g}"
@@ -448,6 +540,9 @@ class ScaledFocusZ:
         if self.z_range != (None, None):
             caps.setdefault("range", {})
             caps["range"]["z"] = (self.z_range[0], self.z_range[1])
+        elif self._limits["position"] != (None, None):
+            caps.setdefault("range", {})
+            caps["range"]["z"] = self._limits["position"]
         out = {}
         for k, (lo, hi) in self._limits.items():
             if (lo, hi) != (None, None):

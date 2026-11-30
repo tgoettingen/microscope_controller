@@ -46,6 +46,7 @@ class ComPort(QObject):
         frame_header: bytes | str = DEFAULT_FRAME_HEADER,
         frame_trailer: bytes | str = DEFAULT_FRAME_TRAILER,
         overflow_policy: str = "overwrite",
+        channel_count: int | None = None,
     ) -> None:
         QObject.__init__(self)
         self.name = name or (str(port) if port else "ComPort")
@@ -60,8 +61,11 @@ class ComPort(QObject):
         self._frame_header = self._marker_bytes(frame_header)
         self._frame_trailer = self._marker_bytes(frame_trailer)
         self._overflow_policy = str(overflow_policy).lower()
+        self._configured_channel_count = None if channel_count is None else int(channel_count)
         if self.sample_format != "int24":
             raise ValueError(f"Unsupported ComPort sample format: {sample_format}")
+        if self._configured_channel_count not in {None, 1, 2}:
+            raise ValueError("channel_count must be 1 or 2")
         if self._frame_length not in {8, 10}:
             raise ValueError("ComPort supports only 8-byte API frames or legacy 10-byte frames")
         if len(self._frame_header) != 2 or len(self._frame_trailer) != 2:
@@ -236,7 +240,12 @@ class ComPort(QObject):
             self._channel_timestamps = {1: None, 2: None}
 
     def get_detector_ids(self) -> list[str]:
-        if self.product_id == 2:
+        channel_count = (
+            2 if self.product_id == 2 else
+            1 if self.product_id is not None else
+            self._configured_channel_count
+        )
+        if channel_count == 2:
             return [f"{self.name} CH1", f"{self.name} CH2"]
         return [str(self.name)]
 
@@ -250,7 +259,7 @@ class ComPort(QObject):
             "gain": self.GAIN,
             "product_id": self.product_id,
             "firmware_version": self.firmware_version,
-            "channel_count": 2 if self.product_id == 2 else 1,
+            "channel_count": len(self.get_detector_ids()),
             "detector_ids": self.get_detector_ids(),
         }
 
