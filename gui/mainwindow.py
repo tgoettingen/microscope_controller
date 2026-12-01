@@ -71,7 +71,7 @@ from core.multiaxis import (
    AxisConfig,
    MultiAxisExperiment, MultiAxisRunner,
    XAxis, YAxis, ZAxis,
-   ChannelAxis, DetectorAxis, RoundAxis, ExcitationAxis,
+   ChannelAxis, CameraAxis, DetectorAxis, RoundAxis, ExcitationAxis,
 )
 
 # Plugin system imports
@@ -198,6 +198,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
       # Paths supplied on the command line (or defaults)
       self._config_path = config_path
+      self._startup_hardware_build = False
       try:
          self._config_filename = Path(config_path).name  # Store config filename for title
       except Exception:
@@ -250,6 +251,7 @@ class MainWindow(QtWidgets.QMainWindow):
       self.devices_released = True
       self.device_session = DeviceSession()
       self.cam = None
+      self.cameras = []
       self.stage = None
       self.focus = None
       self.light = None
@@ -377,14 +379,13 @@ class MainWindow(QtWidgets.QMainWindow):
       # Update window title with loaded filenames
       self._update_window_title()
       
-      # Try to build devices eagerly on startup and reload visible panels
+      # Open devices in the background so the window and its menus stay responsive.
+      self._startup_hardware_build = True
       try:
-         if self._build_devices_now():
-            logger.info("Devices built successfully on startup")
-            # Use QTimer to ensure panel reload happens after layout is fully settled
-            QtCore.QTimer.singleShot(100, self._reload_visible_panels_after_init)
+         self._build_devices_in_background(self._config_path)
       except Exception as e:
-         logger.warning("Failed to build devices on startup: %s", e)
+         self._startup_hardware_build = False
+         logger.warning("Failed to start device initialization on startup: %s", e)
       
    def _reload_visible_panels_after_init(self):
       """Reload visible panels after initialization with existing devices (if already built)."""
@@ -2074,27 +2075,43 @@ class MainWindow(QtWidgets.QMainWindow):
 
    # ----------------- webcam preview (Camera Control) -----------------
 
+   def _update_camera_control_choices(self) -> None:
+      tab = getattr(self, "camctl_tab", None)
+      cameras = [
+         (str(getattr(camera, "name", None) or f"Camera {index + 1}"), index)
+         for index, camera in enumerate(getattr(self, "cameras", []))
+      ]
+      multiview_control = getattr(self, "multiviewctl_tab", None)
+      if multiview_control is not None and hasattr(multiview_control, "set_available_cameras"):
+         multiview_control.set_available_cameras([name for name, _index in cameras])
+      if tab is None or not hasattr(tab, "set_available_cameras"):
+         return
+      tab.set_available_cameras(cameras)
+      selected_index = tab.camera_combo.currentData()
+      self._webcam_index = int(selected_index) if selected_index is not None else -1
+
    def _ensure_webcam(self):
       if self._webcam is not None:
          return self._webcam
+      cameras = getattr(self, "cameras", [])
+      camera_index = int(getattr(self, "_webcam_index", -1))
+      if camera_index < 0 or camera_index >= len(cameras):
+         try:
+            self.camctl_tab.set_exposure_status(
+               False, "No cameras are configured in the active hardware profile."
+            )
+         except Exception:
+            pass
+         return None
+      cam = cameras[camera_index]
       try:
-         from devices.webcam_camera import WebcamCamera
+         connect = getattr(cam, "connect", None)
+         if callable(connect) and not getattr(cam, "connected", False):
+            connect()
       except Exception as exc:
          QtWidgets.QMessageBox.warning(
-            self,
-            "Webcam",
-            f"Webcam support requires opencv-python.\n\nError: {exc}",
+            self, "Camera", f"Could not start {getattr(cam, 'name', 'camera')}.\n\nError: {exc}"
          )
-         return None
-
-      try:
-         if isinstance(self.cam, WebcamCamera):
-            cam = self.cam
-         else:
-            cam = WebcamCamera(index=0)
-         cam.connect()
-      except Exception as exc:
-         QtWidgets.QMessageBox.warning(self, "Webcam", f"Could not start webcam.\n\nError: {exc}")
          return None
 
       self._webcam = cam
@@ -2175,11 +2192,110 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception:
          pass
 
+   def _post_multiview_images(self, images: list[tuple[str, object]], meta: dict) -> None:
+      """Post frames from all cameras together so each scan position stays grouped."""
+      try:
+         tab = getattr(self, "multiview_tab", None)
+         if tab is None:
+            return
+         QtCore.QMetaObject.invokeMethod(
+            tab,
+            "add_images",
+            QtCore.Qt.ConnectionType.QueuedConnection,
+            QtCore.Q_ARG(object, images),
+            QtCore.Q_ARG(dict, meta),
+         )
+      except Exception:
+         logger.exception("Could not post multi-camera frames to the Multi View panel")
+
    def _post_and_save_multiview_image(self, img: object, meta: dict) -> None:
       """Send a multi-view capture to the preview and normal camera saver."""
       self._post_multiview_image(img, meta)
       if bool(getattr(self, "_multiview_save_enabled", False)):
          self._save_image(img, meta)
+
+   def _post_and_save_multiview_images(
+      self, images: list[tuple[str, object]], meta: dict
+   ) -> None:
+      self._post_multiview_images(images, meta)
+      if bool(getattr(self, "_multiview_save_enabled", False)):
+         for camera_name, image in images:
+            if image is None:
+               continue
+            image_meta = dict(meta)
+            image_meta["camera_name"] = camera_name
+            self._save_image(image, image_meta)
+
+   def _capture_multiview_frames(
+      self, cameras: list, state: dict
+   ) -> list[tuple[str, object]]:
+      camera_positions = [
+         value
+         for key, value in state.items()
+         if isinstance(key, str)
+         and key.startswith("Camera axis:")
+         and isinstance(value, dict)
+      ]
+      if camera_positions:
+         images = []
+         for position in camera_positions:
+            camera_name = position["camera"]
+            camera = next(
+               (
+                  configured
+                  for configured in cameras
+                  if str(getattr(configured, "name", "")) == camera_name
+               ),
+               None,
+            )
+            if camera is None:
+               logger.error("Camera axis selected unavailable camera %r", camera_name)
+               continue
+            exposure = float(position["exposure_ms"])
+            try:
+               if hasattr(camera, "set_exposure"):
+                  result = camera.set_exposure(exposure)
+                  if isinstance(result, tuple) and result and not result[0]:
+                     logger.warning(
+                        "Could not set exposure %.1f ms for camera %s: %s",
+                        exposure,
+                        camera_name,
+                        result[1] if len(result) > 1 else "unsupported",
+                     )
+            except Exception:
+               logger.exception("Could not set exposure for camera %s", camera_name)
+            wait_s = float(position.get("wait", 0.0))
+            if wait_s > 0:
+               time.sleep(wait_s)
+            try:
+               image = camera.snap()
+            except Exception:
+               logger.exception("Could not capture image from camera %s", camera_name)
+               image = None
+            axis_number = position.get("axis_number")
+            label = f"{camera_name} ({exposure:g} ms)"
+            if axis_number is not None:
+               label += f" #{axis_number}"
+            images.append((label, image))
+         return images
+
+      images = []
+      for index, camera in enumerate(cameras, start=1):
+         try:
+            if "Channel" not in state:
+               exposure = float(getattr(self, "_camera_exposure_ms", 20.0))
+               if hasattr(camera, "set_exposure"):
+                  camera.set_exposure(exposure)
+         except Exception:
+            logger.warning("Could not set exposure for camera %s", index, exc_info=True)
+         try:
+            image = camera.snap()
+         except Exception:
+            logger.exception("Could not capture image from camera %s", index)
+            image = None
+         camera_name = getattr(camera, "name", None) or f"Camera {index}"
+         images.append((str(camera_name), image))
+      return images
 
    def _capture_and_post_multiview(
       self, state: dict, fallback_cam, output_dir: str | None = None
@@ -2244,7 +2360,10 @@ class MainWindow(QtWidgets.QMainWindow):
       self._stop_webcam_timer()
       old_camera = self._webcam
       self._webcam = None
-      if old_camera is not None:
+      managed_cameras = getattr(self, "cameras", [])
+      if old_camera is not None and not any(
+         old_camera is camera for camera in managed_cameras
+      ):
          try:
             old_camera.disconnect()
          except Exception:
@@ -2516,6 +2635,13 @@ class MainWindow(QtWidgets.QMainWindow):
    #       pass
    def _create_menus(self):
       menubar = self.menuBar()
+      if sys.platform == "darwin":
+         use_window_menu = os.environ.get("MICROSCOPE_IN_WINDOW_MENU", "").strip().lower() in {
+            "1", "true", "yes",
+         }
+         menubar.setNativeMenuBar(not use_window_menu)
+         if use_window_menu:
+            menubar.setStyleSheet("QMenuBar { padding-left: 72px; }")
 
       file_menu = menubar.addMenu("&File")
 
@@ -2523,6 +2649,7 @@ class MainWindow(QtWidgets.QMainWindow):
       load_hw_cfg.triggered.connect(self.load_hardware_config)
       file_menu.addAction(load_hw_cfg)
       configure_hw = QAction("Configure Hardware…", self)
+      configure_hw.setMenuRole(QAction.MenuRole.NoRole)
       configure_hw.triggered.connect(self.configure_hardware)
       file_menu.addAction(configure_hw)
       file_menu.addSeparator()
@@ -5875,8 +6002,42 @@ class MainWindow(QtWidgets.QMainWindow):
 
       cam, stage, focus, light, fw, excitation = self.cam, self.stage, self.focus, self.light, self.fw, self.excitation
 
+      camera_axes = [cfg for cfg in cfgs if cfg.axis_type == "Camera"]
+      camera_axis_ids = [
+         cfg.params.get("axis_id") for cfg in camera_axes
+         if cfg.params.get("axis_id")
+      ]
+      if len(camera_axis_ids) != len(set(camera_axis_ids)):
+         QtWidgets.QMessageBox.warning(
+            self, "Multi View", "Each Camera axis needs a unique identifier."
+         )
+         return
+      if camera_axes:
+         configured_cameras = list(getattr(self, "cameras", []) or [])
+         if not configured_cameras and cam is not None:
+            configured_cameras = [cam]
+         available_names = {
+            str(getattr(camera, "name", None) or f"Camera {index + 1}")
+            for index, camera in enumerate(configured_cameras)
+         }
+         camera_axis_names = [
+            cfg.params.get("camera") for cfg in camera_axes
+         ]
+         missing_names = [
+            name for name in camera_axis_names
+            if name not in available_names
+         ]
+         if missing_names:
+            QtWidgets.QMessageBox.warning(
+               self,
+               "Multi View",
+               "The Camera axis contains cameras that are no longer configured: "
+               + ", ".join(missing_names),
+            )
+            return
+
       axes = []
-      for cfg in cfgs:
+      for axis_index, cfg in enumerate(cfgs):
          t = cfg.axis_type
          p = cfg.params
 
@@ -5945,6 +6106,36 @@ class MainWindow(QtWidgets.QMainWindow):
             )
          elif t == "Channel":
             axes.append(ChannelAxis(cam, light, fw, p["channels"], p.get("wait", 0.0)))
+         elif t == "Camera":
+            camera_name = p["camera"]
+            configured_cameras = list(getattr(self, "cameras", []) or [])
+            if not configured_cameras and cam is not None:
+               configured_cameras = [cam]
+            camera = next(
+               (
+                  configured
+                  for index, configured in enumerate(configured_cameras)
+                  if str(getattr(configured, "name", None) or f"Camera {index + 1}")
+                  == camera_name
+               ),
+               None,
+            )
+            if camera is None:
+               logger.error("Camera axis references unavailable camera %r", camera_name)
+               continue
+            axes.append(
+               CameraAxis(
+                  camera=camera,
+                  camera_name=camera_name,
+                  exposure_ms=p.get(
+                     "exposure_ms",
+                     getattr(self, "_camera_exposure_ms", 20.0),
+                  ),
+                  axis_id=p.get("axis_id") or f"legacy-camera-axis-{axis_index}",
+                  axis_number=p.get("axis_number", 1),
+                  wait_s=p.get("wait", 0.0),
+               )
+            )
          elif t == "Excitation":
             # Get the specific excitation device by name if specified
             exc_name = p.get("excitation")
@@ -5997,15 +6188,6 @@ class MainWindow(QtWidgets.QMainWindow):
          except Exception:
             return
 
-         # If there is no Channel axis in the state, apply the camera-control exposure.
-         if "Channel" not in state:
-            try:
-               exp = float(getattr(self, "_camera_exposure_ms", 20.0))
-               if hasattr(cam, "set_exposure"):
-                  cam.set_exposure(exp)
-            except Exception:
-               pass
-
          # Best-effort illumination gating (only if methods exist)
          try:
             if hasattr(light, "on"):
@@ -6013,17 +6195,16 @@ class MainWindow(QtWidgets.QMainWindow):
          except Exception:
             pass
 
+         cameras = getattr(self, "cameras", None) or [cam]
+         images = self._capture_multiview_frames(cameras, state)
          try:
-            img = cam.snap()
+            if hasattr(light, "off"):
+               light.off()
          except Exception:
-            return
-         finally:
-            try:
-               if hasattr(light, "off"):
-                  light.off()
-            except Exception:
-               pass
+            logger.exception("Could not switch off the light after Multi View capture")
 
+         if not images:
+            return
          meta = {
             "experiment": "multiview",
             "state": dict(state),
@@ -6031,12 +6212,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "source": "multiview",
             "output_dir": output_dir,
          }
-         self._post_and_save_multiview_image(img, meta)
-         # Also show in the main Camera dock
-         try:
-            self._push_camera_frame_to_ui(img)
-         except Exception:
-            pass
+         self._post_and_save_multiview_images(images, meta)
 
       exp = MultiAxisExperiment(axes=axes, measure=measure)
       self.multiview_runner = MultiAxisRunner(exp, on_move=None)
@@ -6760,7 +6936,10 @@ class MainWindow(QtWidgets.QMainWindow):
          return False
 
       webcam = self._webcam
-      if webcam is not None and webcam is not self.cam:
+      managed_cameras = getattr(self, "cameras", [])
+      if webcam is not None and not any(
+         webcam is camera for camera in managed_cameras
+      ):
          try:
             disconnect = getattr(webcam, "disconnect", None)
             if callable(disconnect):
@@ -6772,6 +6951,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
       if not self.device_session.has_devices:
          self.cam = None
+         self.cameras = []
+         self._update_camera_control_choices()
          self.stage = None
          self.focus = None
          self.light = None
@@ -6794,6 +6975,8 @@ class MainWindow(QtWidgets.QMainWindow):
          return False
 
       self.cam = None
+      self.cameras = []
+      self._update_camera_control_choices()
       self.stage = None
       self.focus = None
       self.light = None
@@ -6849,6 +7032,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.det,
             self.excitation,
          ) = built_devices
+         self.cameras = list(bundle.cameras or [self.cam])
+         self._update_camera_control_choices()
          self.devices_built = True
          self.devices_released = False
          # Populate available detectors in multi-axis tab immediately so UI
@@ -7019,6 +7204,8 @@ class MainWindow(QtWidgets.QMainWindow):
    @QtCore.pyqtSlot(str, object, object)
    def _on_hardware_config_build_completed(self, path: str, bundle, error) -> None:
       self._hardware_build_thread = None
+      startup_build = self._startup_hardware_build
+      self._startup_hardware_build = False
       if error is not None:
          self.devices_built = False
          self.devices_released = not self.device_session.has_devices
@@ -7026,13 +7213,18 @@ class MainWindow(QtWidgets.QMainWindow):
             "Could not build devices from hardware config %s: %s", path, error,
             exc_info=(type(error), error, error.__traceback__),
          )
-         QtWidgets.QMessageBox.warning(
-            self, "Hardware Configuration",
-            f"Profile saved, but some devices could not be opened:\n{error}\n\n{path}",
-         )
-         self.statusBar().showMessage(
-            f"Hardware config loaded (devices NOT opened): {path}", 10000
-         )
+         if startup_build:
+            self.statusBar().showMessage(
+               "Hardware devices could not be opened; review the application log.", 10000
+            )
+         else:
+            QtWidgets.QMessageBox.warning(
+               self, "Hardware Configuration",
+               f"Profile saved, but some devices could not be opened:\n{error}\n\n{path}",
+            )
+            self.statusBar().showMessage(
+               f"Hardware config loaded (devices NOT opened): {path}", 10000
+            )
          return
 
       (
@@ -7044,6 +7236,8 @@ class MainWindow(QtWidgets.QMainWindow):
          self.det,
          self.excitation,
       ) = bundle.as_factory_result()
+      self.cameras = list(bundle.cameras or [self.cam])
+      self._update_camera_control_choices()
       self._connect_detector_errors(self.det)
       self.devices_built = True
       self.devices_released = False
@@ -7066,10 +7260,14 @@ class MainWindow(QtWidgets.QMainWindow):
                   detector_id,
                )
 
-      self.statusBar().showMessage(
-         f"Hardware config loaded and devices opened: {path}", 5000
-      )
-      self._reload_hardware_panels()
+      if startup_build:
+         self.statusBar().showMessage(f"Hardware devices opened: {path}", 5000)
+         QtCore.QTimer.singleShot(100, self._reload_visible_panels_after_init)
+      else:
+         self.statusBar().showMessage(
+            f"Hardware config loaded and devices opened: {path}", 5000
+         )
+         self._reload_hardware_panels()
 
    def _reload_hardware_panels(self) -> None:
       """Refresh visible hardware panels after a successful profile switch."""

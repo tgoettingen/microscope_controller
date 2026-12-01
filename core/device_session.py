@@ -17,12 +17,16 @@ class DeviceBundle:
     filter_wheel: Any
     detectors: Any
     excitation: Any
+    cameras: Any = None
 
     @classmethod
     def from_factory_result(cls, devices: tuple) -> DeviceBundle:
         if len(devices) != 7:
             raise ValueError(f"Device factory returned {len(devices)} entries; expected 7")
-        return cls(*devices)
+        camera_result = devices[0]
+        cameras = list(camera_result) if isinstance(camera_result, (list, tuple)) else [camera_result]
+        camera = cameras[0] if cameras else None
+        return cls(camera, *devices[1:], cameras=cameras)
 
     def as_factory_result(self) -> tuple:
         return (
@@ -38,7 +42,7 @@ class DeviceBundle:
     def iter_devices(self):
         seen = set()
         for item in (
-            self.camera,
+            self.cameras if self.cameras is not None else self.camera,
             self.stage,
             self.focus,
             self.light,

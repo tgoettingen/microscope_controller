@@ -34,12 +34,8 @@ class CameraControlTab(QtWidgets.QWidget):
         self.fps_spin.setValue(10.0)
 
         self.camera_combo = QtWidgets.QComboBox()
-        self.camera_combo.setToolTip(
-            "Select the system camera by OpenCV device index. "
-            "Camera names are not available through the current backend."
-        )
-        for index in range(10):
-            self.camera_combo.addItem(f"Camera {index}", index)
+        self.camera_combo.setToolTip("Select a camera added to the active hardware profile.")
+        self.camera_combo.setEnabled(False)
 
         form.addRow("Camera", self.camera_combo)
         form.addRow("Exposure", self.exposure_spin)
@@ -76,6 +72,29 @@ class CameraControlTab(QtWidgets.QWidget):
         combo_index = self.camera_combo.findData(int(camera_index))
         if combo_index >= 0:
             self.camera_combo.setCurrentIndex(combo_index)
+
+    def set_available_cameras(self, cameras: list[tuple[str, int]]) -> None:
+        selected_camera = self.camera_combo.currentData()
+        self.camera_combo.blockSignals(True)
+        try:
+            self.camera_combo.clear()
+            for name, camera_index in cameras:
+                self.camera_combo.addItem(str(name), int(camera_index))
+            if selected_camera is not None:
+                selected_index = self.camera_combo.findData(int(selected_camera))
+                if selected_index >= 0:
+                    self.camera_combo.setCurrentIndex(selected_index)
+            self.camera_combo.setEnabled(bool(cameras))
+            if cameras:
+                self.camera_combo.setToolTip(
+                    "Select a camera added to the active hardware profile."
+                )
+            else:
+                self.camera_combo.setToolTip(
+                    "No cameras are configured in the active hardware profile."
+                )
+        finally:
+            self.camera_combo.blockSignals(False)
 
     def set_exposure_status(self, success: bool | None, message: str) -> None:
         self.exposure_status_label.setText(message)

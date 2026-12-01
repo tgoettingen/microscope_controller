@@ -67,6 +67,32 @@ class DeviceConfigValidationTests(unittest.TestCase):
             validate_device_config({"camera": {"type": "WebcamCamera", "index": -1}})
         self.assertIn("camera.index must be a non-negative integer", str(raised.exception))
 
+    def test_validates_each_camera_in_a_multi_camera_profile(self):
+        validate_device_config({
+            "camera": [
+                {"type": "simulated"},
+                {"type": "WebcamCamera", "device_id": "camera-b"},
+            ]
+        })
+
+        with self.assertRaises(ConfigurationValidationError) as raised:
+            validate_device_config({
+                "camera": [
+                    {"type": "simulated"},
+                    {"type": "WebcamCamera", "index": -1},
+                ]
+            })
+        self.assertIn("camera[1].index must be a non-negative integer", str(raised.exception))
+
+        with self.assertRaises(ConfigurationValidationError) as raised:
+            validate_device_config({
+                "camera": {"type": "simulated", "display_name": "  "}
+            })
+        self.assertIn(
+            "camera.display_name must be non-empty text or null",
+            str(raised.exception),
+        )
+
     def test_reports_invalid_scaling_and_reversed_ranges(self):
         with self.assertRaises(ConfigurationValidationError) as raised:
             validate_device_config(
@@ -128,6 +154,26 @@ class MultiAxisValidationTests(unittest.TestCase):
                                 "wait": 0.0,
                             },
                         },
+                        {
+                            "axis_type": "Camera",
+                            "params": {
+                                "camera": "Camera A",
+                                "axis_id": "camera-a-1",
+                                "axis_number": 1,
+                                "exposure_ms": 10.0,
+                                "wait": 0.0,
+                            },
+                        },
+                        {
+                            "axis_type": "Camera",
+                            "params": {
+                                "camera": "Camera A",
+                                "axis_id": "camera-a-2",
+                                "axis_number": 2,
+                                "exposure_ms": 20.0,
+                                "wait": 0.0,
+                            },
+                        },
                         {"axis_type": "Round", "params": {"n_rounds": 2}},
                     ]
                 }
@@ -164,6 +210,42 @@ class MultiAxisValidationTests(unittest.TestCase):
     def test_rejects_missing_axes(self):
         with self.assertRaises(ConfigurationValidationError):
             validate_multiaxis_scan_data({"multiaxis": {"axes": []}})
+
+    def test_rejects_missing_or_duplicate_camera_axes(self):
+        for camera in ("", None):
+            with self.subTest(camera=camera):
+                with self.assertRaises(ConfigurationValidationError):
+                    validate_multiaxis_scan_data({
+                        "multiaxis": {
+                            "axes": [{
+                                "axis_type": "Camera",
+                                "params": {"camera": camera},
+                            }]
+                        }
+                    })
+
+        with self.assertRaises(ConfigurationValidationError) as raised:
+            validate_multiaxis_scan_data({
+                "multiaxis": {
+                    "axes": [
+                        {
+                            "axis_type": "Camera",
+                            "params": {
+                                "camera": "Camera A",
+                                "axis_id": "same-axis",
+                            },
+                        },
+                        {
+                            "axis_type": "Camera",
+                            "params": {
+                                "camera": "Camera A",
+                                "axis_id": "same-axis",
+                            },
+                        },
+                    ]
+                }
+            })
+        self.assertIn("Camera axis IDs must be unique", str(raised.exception))
 
 
 if __name__ == "__main__":

@@ -50,6 +50,19 @@ class DeviceSessionTests(unittest.TestCase):
         self.assertEqual(session.release(), [])
         self.assertEqual(shared.disconnect_count, 1)
 
+    def test_bundle_exposes_all_cameras_and_releases_them(self):
+        cameras = [_Device(), _Device()]
+        other_devices = tuple(_Device() for _ in range(6))
+        devices = (cameras, *other_devices)
+        session = DeviceSession()
+
+        bundle = session.build("devices.json", builder=lambda _path: devices)
+
+        self.assertIs(bundle.camera, cameras[0])
+        self.assertEqual(bundle.cameras, cameras)
+        self.assertEqual(session.release(), [])
+        self.assertTrue(all(camera.disconnect_count == 1 for camera in cameras))
+
 
 if __name__ == "__main__":
     unittest.main()

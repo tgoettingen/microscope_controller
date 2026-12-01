@@ -5,6 +5,7 @@ from PyQt6 import QtWidgets, QtCore, QtGui
 from core.multiaxis import AxisConfig
 
 # Import dialogs ONLY — these must NOT import gui.tabs.*
+from gui.dialogs.camera_axis_dialog import CameraAxisDialog
 from gui.dialogs.motor_axis_dialog import MotorAxisDialog
 from gui.dialogs.channel_axis_dialog import ChannelAxisDialog
 from gui.dialogs.round_axis_dialog import RoundAxisDialog
@@ -24,6 +25,7 @@ class MultiViewControlTab(QtWidgets.QWidget):
     def __init__(self, parent=None, config_path=None):
         super().__init__(parent)
         self._config_path = config_path
+        self._camera_names: list[str] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -66,7 +68,13 @@ class MultiViewControlTab(QtWidgets.QWidget):
 
     def _add_axis_dialog(self) -> None:
         dlg = QtWidgets.QInputDialog(self)
-        dlg.setComboBoxItems(["X", "Y", "Z", "Channel", "Round"])
+        axis_types = ["X", "Y", "Z", "Channel", "Round"]
+        camera_options = {
+            f"Camera: {name}": name
+            for name in self._camera_names
+        }
+        axis_types.extend(camera_options)
+        dlg.setComboBoxItems(axis_types)
         dlg.setLabelText("Select axis type:")
         dlg.setWindowTitle("Add Axis")
 
@@ -81,6 +89,20 @@ class MultiViewControlTab(QtWidgets.QWidget):
             d = ChannelAxisDialog(self)
         elif axis_type == "Round":
             d = RoundAxisDialog(self)
+        elif axis_type in camera_options:
+            camera_name = camera_options[axis_type]
+            camera_axis_numbers = [
+                cfg.params.get("axis_number", 0)
+                for cfg in self.get_axis_configs()
+                if cfg.axis_type == "Camera"
+                and cfg.params.get("camera") == camera_name
+            ]
+            axis_number = max(camera_axis_numbers, default=0) + 1
+            d = CameraAxisDialog(
+                camera_name,
+                parent=self,
+                axis_number=axis_number,
+            )
         else:
             return
 
@@ -110,6 +132,12 @@ class MultiViewControlTab(QtWidgets.QWidget):
             dlg = ChannelAxisDialog(self)
         elif cfg.axis_type == "Round":
             dlg = RoundAxisDialog(self)
+        elif cfg.axis_type == "Camera":
+            dlg = CameraAxisDialog(
+                str(cfg.params.get("camera", "")),
+                parent=self,
+                config=cfg,
+            )
         else:
             return
 
@@ -180,7 +208,14 @@ class MultiViewControlTab(QtWidgets.QWidget):
             if isinstance(cfg, AxisConfig):
                 cfgs.append(cfg)
         return cfgs
-    
+
+    def set_available_cameras(self, camera_names: list[str]) -> None:
+        self._camera_names = list(dict.fromkeys(
+            name.strip()
+            for name in camera_names
+            if isinstance(name, str) and name.strip()
+        ))
+
     def keyPressEvent(self, event):
         """Handle keyboard events - Ctrl+H hides panel, Ctrl+R reloads panel (hide and show)."""
         if event.key() == QtCore.Qt.Key.Key_H and event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:

@@ -416,21 +416,36 @@ def _build_devices(config_path, resources):
 
     # Camera
     camera_cfg = cfg.get("camera", {"type": "simulated"})
-    registered, camera = build_registered_device("camera", camera_cfg)
-    if registered:
-        pass
-    elif camera_cfg.get("type") == "WebcamCamera":
-        from devices.webcam_camera import WebcamCamera
+    camera_configs = camera_cfg if isinstance(camera_cfg, list) else [camera_cfg]
+    cameras = []
+    for index, camera_config in enumerate(camera_configs, start=1):
+        registered, camera_device = build_registered_device("camera", camera_config)
+        if registered:
+            pass
+        elif camera_config.get("type") == "WebcamCamera":
+            from devices.webcam_camera import WebcamCamera
 
-        camera = WebcamCamera(
-            index=int(camera_cfg.get("index", 0)),
-            device_id=camera_cfg.get("device_id"),
+            camera_device = WebcamCamera(
+                index=int(camera_config.get("index", 0)),
+                device_id=camera_config.get("device_id"),
+            )
+        elif camera_config.get("type") == "simulated":
+            camera_device = SimulatedCamera()
+        else:
+            camera_device = SimulatedCamera()
+        camera_name = (
+            camera_config.get("display_name")
+            or camera_config.get("camera_name")
+            or f"Camera {index}"
         )
-    elif camera_cfg.get("type") == "simulated":
-        camera = SimulatedCamera()
-    else:
-        camera = SimulatedCamera()  # default
-    resources.append(camera)
+        if isinstance(camera_name, str) and camera_name.strip():
+            try:
+                camera_device.name = camera_name.strip()
+            except Exception:
+                logger.debug("Camera device does not allow a configured display name")
+        resources.append(camera_device)
+        cameras.append(camera_device)
+    camera = cameras if isinstance(camera_cfg, list) else cameras[0]
 
     # Light
     light_cfg = cfg.get("light", {"type": "simulated"})

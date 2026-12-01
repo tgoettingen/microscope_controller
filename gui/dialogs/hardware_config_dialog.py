@@ -62,6 +62,7 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         self.setSizeGripEnabled(True)
         self._original = deepcopy(config)
         self.fields: dict[str, dict[str, Any]] = {}
+        self._camera_rows: list[dict[str, Any]] = []
         self._detector_rows: list[dict[str, Any]] = []
         self._excitation_rows: list[dict[str, Any]] = []
         self._profiled_roles = set(config)
@@ -642,12 +643,194 @@ class HardwareConfigDialog(QtWidgets.QDialog):
             combo.blockSignals(False)
 
     def _build_camera_tab(self) -> None:
-        self._build_simulated_page(
-            "camera", "Camera",
-            "Choose a detected camera by its device name and hardware details. "
-            "The selected device is identified by its camera ID, not by a manually "
-            "entered index. Use Refresh cameras after connecting a new camera.",
+        page, form = self._page(
+            "Camera",
+            "Add every camera connected to this microscope. Multi View captures "
+            "an image from each configured camera at every scan position.",
         )
+        self.camera_container = QtWidgets.QWidget()
+        self.camera_layout = QtWidgets.QVBoxLayout(self.camera_container)
+        self.camera_layout.setContentsMargins(0, 0, 0, 0)
+        form.addRow(self.camera_container)
+        self.add_camera_button = QtWidgets.QPushButton("Add camera")
+        form.addRow(self.add_camera_button)
+        self.add_camera_button.clicked.connect(
+            lambda: self._add_camera_row({"type": "simulated"})
+        )
+
+        camera_config = self._original.get("camera", {"type": "simulated"})
+        camera_configs = (
+            camera_config if isinstance(camera_config, list) else [camera_config]
+        )
+        camera_configs = [
+            item for item in camera_configs if isinstance(item, dict)
+        ] or [{"type": "simulated"}]
+        for config in camera_configs:
+            self._add_camera_row(config)
+        self._add_page(page)
+
+    def _add_camera_row(self, config: dict[str, Any]) -> dict[str, Any]:
+        row_widget = QtWidgets.QGroupBox(f"Camera {len(self._camera_rows) + 1}")
+        row_layout = QtWidgets.QVBoxLayout(row_widget)
+        form = QtWidgets.QFormLayout()
+        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        row_layout.addLayout(form)
+
+        camera_type_combo = self._camera_type_combo(config)
+        default_name = (
+            config.get("display_name")
+            or config.get("camera_name")
+            or f"Camera {len(self._camera_rows) + 1}"
+        )
+        fields: dict[str, Any] = {
+            "type": camera_type_combo,
+            "display_name": self._text(default_name),
+            "_display_name_customized": "display_name" in config,
+            "_form": form,
+            "_original": deepcopy(config),
+            "_row_widget": row_widget,
+        }
+        form.addRow("Display name:", fields["display_name"])
+        form.addRow("Camera type:", fields["type"])
+
+        refresh_row = QtWidgets.QWidget()
+        refresh_layout = QtWidgets.QHBoxLayout(refresh_row)
+        refresh_layout.setContentsMargins(0, 0, 0, 0)
+        fields["_refresh_button"] = QtWidgets.QPushButton("Refresh cameras")
+        fields["_camera_list_status"] = QtWidgets.QLabel()
+        fields["_camera_list_status"].setWordWrap(True)
+        refresh_layout.addWidget(fields["_refresh_button"])
+        refresh_layout.addWidget(fields["_camera_list_status"], 1)
+        form.addRow("Available cameras:", refresh_row)
+        fields["_camera_list_status"].setText(
+            f"Could not list cameras: {self._camera_discovery_error}"
+            if self._camera_discovery_error
+            else (
+                f"{self._camera_discovery_count} camera"
+                f"{'s' if self._camera_discovery_count != 1 else ''} detected"
+            )
+        )
+        fields["_refresh_button"].clicked.connect(
+            lambda _checked=False, controls=fields:
+            self._refresh_camera_choices(controls)
+        )
+        fields["_custom_fields"] = {
+            registration.device_type: self._registered_fields(
+                "camera", registration.device_type, config, form
+            )
+            for registration in registered_device_types("camera")
+        }
+
+        self._camera_rows.append(fields)
+        self.camera_layout.addWidget(row_widget)
+        controls = QtWidgets.QHBoxLayout()
+        controls.addStretch(1)
+        remove_button = QtWidgets.QPushButton("Remove camera")
+        remove_button.setEnabled(len(self._camera_rows) > 1)
+        controls.addWidget(remove_button)
+        row_layout.addLayout(controls)
+        fields["_remove_button"] = remove_button
+        remove_button.clicked.connect(
+            lambda _checked=False, camera_fields=fields:
+            self._remove_camera_row(camera_fields)
+        )
+        for camera_row in self._camera_rows:
+            camera_row["_remove_button"].setEnabled(len(self._camera_rows) > 1)
+
+        self._add_probe_controls("camera", form, fields)
+        self._watch_configuration_fields("camera", fields)
+        fields["display_name"].textEdited.connect(
+            lambda _text, camera_fields=fields:
+            camera_fields.__setitem__("_display_name_customized", True)
+        )
+        self._update_custom_form_fields(fields, self._selected_device_type(fields["type"]))
+        fields["type"].currentIndexChanged.connect(
+            lambda _index, camera_fields=fields:
+            self._set_default_camera_display_name(camera_fields)
+        )
+        fields["type"].currentIndexChanged.connect(
+            lambda _index, camera_fields=fields:
+            self._update_custom_form_fields(
+                camera_fields, self._selected_device_type(camera_fields["type"])
+            )
+        )
+        fields["type"].currentIndexChanged.connect(
+            lambda _index, camera_fields=fields:
+            self._update_camera_row_added_status(camera_fields)
+        )
+        if len(self._camera_rows) == 1:
+            self.fields["camera"] = fields
+        self._update_camera_row_added_status(fields)
+        if all(role in self.fields for role in ("stage", "focus", "light", "filter_wheel")):
+            self._refresh_hardware_summary()
+        return fields
+
+    def _set_default_camera_display_name(self, fields: dict[str, Any]) -> None:
+        if fields["_display_name_customized"]:
+            return
+        device_type = self._selected_device_type(fields["type"])
+        if device_type == "WebcamCamera":
+            name = fields["type"].currentData(CAMERA_NAME_ROLE)
+            if not name:
+                name = fields["type"].currentText()
+        else:
+            registration = get_device_type("camera", device_type)
+            name = registration.label if registration is not None else None
+        if not name:
+            index = next(
+                index for index, row in enumerate(self._camera_rows)
+                if row is fields
+            )
+            name = f"Camera {index + 1}"
+        fields["display_name"].setText(str(name))
+
+    def _remove_camera_row(self, fields: dict[str, Any]) -> None:
+        if len(self._camera_rows) <= 1:
+            return
+        self._camera_rows.remove(fields)
+        fields["_row_widget"].deleteLater()
+        for index, row in enumerate(self._camera_rows, start=1):
+            row["_row_widget"].setTitle(f"Camera {index}")
+            row["_remove_button"].setEnabled(len(self._camera_rows) > 1)
+        self.fields["camera"] = self._camera_rows[0]
+        self._update_fixed_added_status("camera")
+        self._refresh_hardware_summary()
+
+    def _update_camera_row_added_status(self, fields: dict[str, Any]) -> None:
+        config = self._section_from_widgets("camera", fields)
+        device_type = str(config.get("type", "simulated"))
+        profiled = self._camera_is_profiled(config)
+        state = "in current profile" if profiled else "pending save"
+        fields["_status_label"].setText(
+            f"{state} · {self._device_label('camera', device_type)}"
+        )
+
+    def _camera_is_profiled(self, config: dict[str, Any]) -> bool:
+        for profiled in self._profiled_camera_configs():
+            if profiled.get("type") != config.get("type"):
+                continue
+            if config.get("type") == "WebcamCamera":
+                saved_name = profiled.get("display_name", profiled.get("camera_name"))
+                if config.get("device_id") or profiled.get("device_id"):
+                    if config.get("device_id") == profiled.get("device_id"):
+                        return saved_name is None or saved_name == config.get("display_name")
+                elif config.get("index", 0) == profiled.get("index", 0):
+                    return saved_name is None or saved_name == config.get("display_name")
+            elif all(
+                profiled.get(key) == value
+                for key, value in config.items()
+                if key != "type" and key in profiled
+            ):
+                return True
+        return False
+
+    def _profiled_camera_configs(self) -> list[dict[str, Any]]:
+        configs = self._original.get("camera", {})
+        if isinstance(configs, dict):
+            return [configs]
+        if isinstance(configs, list):
+            return [config for config in configs if isinstance(config, dict)]
+        return []
 
     def _build_light_tab(self) -> None:
         self._build_simulated_page(
@@ -666,7 +849,7 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         )
 
     def _add_fixed_probe_controls(self) -> None:
-        for role in ("stage", "focus", "camera", "light", "filter_wheel"):
+        for role in ("stage", "focus", "light", "filter_wheel"):
             self._add_probe_controls(role, self.fields[role]["_form"], self.fields[role])
             self._update_fixed_added_status(role)
             fields = self.fields[role]
@@ -680,6 +863,9 @@ class HardwareConfigDialog(QtWidgets.QDialog):
 
     def _update_fixed_added_status(self, role: str) -> None:
         fields = self.fields[role]
+        if role == "camera":
+            self._update_camera_row_added_status(fields)
+            return
         device_type = self._selected_device_type(fields["type"])
         if device_type in self._profiled_device_types.get(role, set()):
             state = "changes pending save" if role in self._dirty_roles else "in current profile"
@@ -741,7 +927,7 @@ class HardwareConfigDialog(QtWidgets.QDialog):
     def _refresh_hardware_summary(self) -> None:
         entries = []
         role_labels = {
-            "stage": "XY stage", "focus": "Focus", "camera": "Camera",
+            "stage": "XY stage", "focus": "Focus",
             "light": "Light", "filter_wheel": "Filter wheel",
         }
         for role, label in role_labels.items():
@@ -755,8 +941,17 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                 if role in self._dirty_roles:
                     added = "changes pending save"
                 entries.append(
-                    f"{config.get('camera_name', label) if role == 'camera' else label}: "
-                    f"{self._device_label(role, device_type)} ({added})"
+                    f"{label}: {self._device_label(role, device_type)} ({added})"
+                )
+        for index, config in enumerate(self._camera_configs_from_rows(), start=1):
+            device_type = str(config.get("type", "simulated"))
+            if device_type != "simulated":
+                name = config.get("display_name") or config.get("camera_name") or (
+                    "Camera" if len(self._camera_rows) == 1 else f"Camera {index}"
+                )
+                added = "in profile" if self._camera_is_profiled(config) else "pending save"
+                entries.append(
+                    f"{name}: {self._device_label('camera', device_type)} ({added})"
                 )
         for index, config in enumerate(self._sections_from_rows("detector")):
             device_type = str(config.get("type", "simulated"))
@@ -841,6 +1036,9 @@ class HardwareConfigDialog(QtWidgets.QDialog):
             if role in {"detector", "excitation"}:
                 fields["_dirty"] = True
                 self._update_row_added_status(fields)
+            elif role == "camera":
+                self._dirty_roles.add(role)
+                self._update_camera_row_added_status(fields)
             else:
                 self._dirty_roles.add(role)
                 self._update_fixed_added_status(role)
@@ -851,8 +1049,10 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         registration = get_device_type(role, device_type)
         return registration.label if registration is not None else device_type
 
-    def _section_from_widgets(self, role: str) -> dict[str, Any]:
-        fields = self.fields[role]
+    def _section_from_widgets(
+        self, role: str, fields: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        fields = fields or self.fields[role]
         device_type = self._selected_device_type(fields["type"])
         if role == "stage":
             result = {"type": device_type}
@@ -885,6 +1085,11 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                 }
         else:
             result = {"type": device_type}
+        if role == "camera":
+            result.update({
+                key: value for key, value in fields.get("_original", {}).items()
+                if key not in {"type", "index", "device_id", "camera_name"}
+            })
         if role == "camera" and device_type == "WebcamCamera":
             combo = fields["type"]
             camera_index = combo.currentData(CAMERA_INDEX_ROLE)
@@ -893,6 +1098,8 @@ class HardwareConfigDialog(QtWidgets.QDialog):
             result["camera_name"] = combo.currentData(CAMERA_NAME_ROLE) or combo.currentText()
             if not device_id:
                 result["index"] = int(camera_index if camera_index is not None else 0)
+        if role == "camera":
+            result["display_name"] = fields["display_name"].text().strip()
         if device_type in fields.get("_custom_fields", {}):
             result.update(self._read_registered_fields(
                 fields["_custom_fields"][device_type], validate_required=False
@@ -934,7 +1141,9 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                 configs = self._sections_from_rows(role)
                 device_config = configs[fields["_row_index"]]
             else:
-                device_config = self._section_from_widgets(role)
+                device_config = self._section_from_widgets(
+                    role, fields if role == "camera" else None
+                )
             probe_index = fields["_row_index"] if role in {"detector", "excitation"} else None
             status.setObjectName(self._probe_name(role, device_config, probe_index))
             status.setProperty("probe_label", status.objectName())
@@ -1346,6 +1555,21 @@ class HardwareConfigDialog(QtWidgets.QDialog):
         if not self._excitation_rows:
             self._add_excitation({"type": "simulated", "name": "excitation"})
 
+    def _camera_configs_from_rows(
+        self, *, validate_required: bool = False
+    ) -> list[dict[str, Any]]:
+        configs = []
+        for fields in self._camera_rows:
+            config = self._section_from_widgets("camera", fields)
+            device_type = config["type"]
+            if device_type in fields["_custom_fields"]:
+                config.update(self._read_registered_fields(
+                    fields["_custom_fields"][device_type],
+                    validate_required=validate_required,
+                ))
+            configs.append(config)
+        return configs
+
     @staticmethod
     def _set_optional(widget: QtWidgets.QWidget, value: Any) -> None:
         check = widget._check
@@ -1431,23 +1655,17 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                 focus_fields["_custom_fields"][focus_config["type"]]
             ))
         config["focus"] = focus_config
-        for key in ("camera", "filter_wheel"):
+        camera_configs = self._camera_configs_from_rows(validate_required=True)
+        original_camera = self._original.get("camera")
+        config["camera"] = (
+            camera_configs[0]
+            if len(camera_configs) == 1 and not isinstance(original_camera, list)
+            else camera_configs
+        )
+
+        for key in ("filter_wheel",):
             block = deepcopy(self._original.get(key, {}))
             block["type"] = self._selected_device_type(self.fields[key]["type"])
-            if key == "camera" and block["type"] == "WebcamCamera":
-                camera = self._section_from_widgets("camera")
-                block["device_id"] = camera["device_id"]
-                block["camera_name"] = camera["camera_name"]
-                if "index" in camera:
-                    block["index"] = camera["index"]
-                else:
-                    block.pop("index", None)
-            elif (
-                key == "camera"
-                and self._original.get("camera", {}).get("type") == "WebcamCamera"
-            ):
-                for webcam_setting in ("index", "device_id", "camera_name"):
-                    block.pop(webcam_setting, None)
             if block["type"] in self.fields[key]["_custom_fields"]:
                 block.update(self._read_registered_fields(
                     self.fields[key]["_custom_fields"][block["type"]]
@@ -1566,10 +1784,20 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                         raise ValueError(f"Select or enter a serial port for excitation device {index + 1}.")
                     if not device.get("name"):
                         raise ValueError(f"Enter a name for excitation device {index + 1}.")
+            camera_configs = config.get("camera", [])
+            camera_configs = camera_configs if isinstance(camera_configs, list) else [camera_configs]
+            camera_names = [
+                camera.get("display_name", "").strip()
+                for camera in camera_configs
+                if isinstance(camera, dict)
+            ]
+            if any(not name for name in camera_names):
+                raise ValueError("Enter a display name for every camera.")
+            if len({name.casefold() for name in camera_names}) != len(camera_names):
+                raise ValueError("Camera display names must be unique.")
             for role, type_key, selected in (
                 ("stage", "type", config.get("stage")),
                 ("focus", "type", config.get("focus")),
-                ("camera", "type", config.get("camera")),
                 ("light", "type", config.get("light")),
                 ("filter_wheel", "type", config.get("filter_wheel")),
             ):
@@ -1580,6 +1808,14 @@ class HardwareConfigDialog(QtWidgets.QDialog):
                             field.key: (field, self.fields[role]["_custom_fields"][registration.device_type][field.key][1])
                             for field in registration.fields
                         })
+            for index, selected in enumerate(camera_configs):
+                if isinstance(selected, dict):
+                    registration = get_device_type("camera", selected.get("type", ""))
+                    if registration:
+                        fields = self._camera_rows[index]["_custom_fields"][
+                            registration.device_type
+                        ]
+                        self._read_registered_fields(fields)
             if not self.path_edit.text().strip():
                 raise ValueError("Choose a profile file path.")
         except (ValueError, TypeError) as exc:

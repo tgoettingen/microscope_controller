@@ -53,6 +53,12 @@ class AxisConfig:
             return f"{t}: {p['start']} → {p['end']} (step {p['step']}){motor_info}{mode_info}"
         if t == "Channel":
             return f"Channel axis ({len(p['channels'])} channels)"
+        if t == "Camera":
+            camera = p.get("camera", "")
+            exposure = p.get("exposure_ms", 20.0)
+            axis_number = p.get("axis_number")
+            suffix = f" #{axis_number}" if axis_number is not None else ""
+            return f"Camera: {camera} ({exposure:g} ms){suffix}"
         if t == "Detector":
             det_name = p.get("detector")
             prefix = f"Detector axis [{det_name}]" if det_name else "Detector axis"
@@ -354,6 +360,44 @@ class ChannelAxis(Axis):
         self.camera.set_exposure(pos.exposure_ms)
         if self.wait_s > 0:
             time.sleep(self.wait_s)
+
+
+class CameraAxis(Axis):
+    """Capture one camera/exposure setting as a distinct Multi View series."""
+
+    def __init__(
+        self,
+        camera,
+        camera_name: str,
+        exposure_ms: float = 20.0,
+        axis_id: str | None = None,
+        axis_number: int = 1,
+        wait_s: float = 0.0,
+    ):
+        self.camera = camera
+        self.camera_name = camera_name
+        self.exposure_ms = float(exposure_ms)
+        self.axis_id = axis_id or f"{camera_name}-{axis_number}"
+        self.axis_number = int(axis_number)
+        self.wait_s = float(wait_s)
+
+    def name(self) -> str:
+        return f"Camera axis:{self.axis_id}"
+
+    def prepare(self) -> None:
+        pass
+
+    def positions(self):
+        yield {
+            "camera": self.camera_name,
+            "exposure_ms": self.exposure_ms,
+            "axis_id": self.axis_id,
+            "axis_number": self.axis_number,
+            "wait": self.wait_s,
+        }
+
+    def apply(self, pos: dict) -> None:
+        self.camera.set_exposure(float(pos["exposure_ms"]))
 
 
 # ---------------------------------------------------------

@@ -16,9 +16,18 @@ def validate_device_config(config: Any) -> None:
     if not isinstance(config, Mapping):
         raise ConfigurationValidationError(["root must be a JSON object"])
 
-    for key in ("stage", "focus", "camera", "light", "filter_wheel", "excitation"):
+    for key in ("stage", "focus", "light", "filter_wheel", "excitation"):
         if key in config:
             _validate_device_block(key, config[key], errors)
+
+    cameras = config.get("camera")
+    if isinstance(cameras, list):
+        if not cameras:
+            errors.append("camera must contain at least one configured camera")
+        for index, camera in enumerate(cameras):
+            _validate_device_block(f"camera[{index}]", camera, errors)
+    elif cameras is not None:
+        _validate_device_block("camera", cameras, errors)
 
     detectors = config.get("detector")
     if isinstance(detectors, list):
@@ -42,7 +51,7 @@ def _validate_device_block(name: str, block: Any, errors: list[str]) -> None:
     device_type = block.get("type")
     if not isinstance(device_type, str) or not device_type.strip():
         errors.append(f"{name}.type must be a non-empty string")
-    elif name == "camera" and device_type == "WebcamCamera":
+    elif name.startswith("camera") and device_type == "WebcamCamera":
         index = block.get("index", 0)
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
             errors.append(f"{name}.index must be a non-negative integer")
@@ -50,6 +59,12 @@ def _validate_device_block(name: str, block: Any, errors: list[str]) -> None:
             value = block.get(key)
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 errors.append(f"{name}.{key} must be non-empty text or null")
+    if name.startswith("camera"):
+        display_name = block.get("display_name")
+        if display_name is not None and (
+            not isinstance(display_name, str) or not display_name.strip()
+        ):
+            errors.append(f"{name}.display_name must be non-empty text or null")
 
     for key, value in block.items():
         if key in {"scaling", "range"}:
@@ -169,6 +184,28 @@ def validate_multiaxis_scan_data(scan_data: Any) -> None:
             continue
         _validate_axis(axis_type, params, prefix, errors)
 
+    camera_axes = [
+        axis for axis in axes
+        if isinstance(axis, Mapping) and axis.get("axis_type") == "Camera"
+    ]
+    camera_axis_ids = []
+    camera_axis_numbers = []
+    for axis in camera_axes:
+        params = axis.get("params")
+        if not isinstance(params, Mapping):
+            continue
+        axis_id = params.get("axis_id")
+        if isinstance(axis_id, str):
+            camera_axis_ids.append(axis_id)
+        camera = params.get("camera")
+        axis_number = params.get("axis_number")
+        if isinstance(camera, str) and isinstance(axis_number, int) and not isinstance(axis_number, bool):
+            camera_axis_numbers.append((camera, axis_number))
+    if len(camera_axis_ids) != len(set(camera_axis_ids)):
+        errors.append("multiaxis.axes Camera axis IDs must be unique")
+    if len(camera_axis_numbers) != len(set(camera_axis_numbers)):
+        errors.append("multiaxis.axes Camera axis numbers must be unique per camera")
+
     if errors:
         raise ConfigurationValidationError(errors)
 
@@ -240,6 +277,23 @@ def _validate_axis(
                     f"{channel_path}.exposure_ms",
                     errors,
                 )
+        _nonnegative_number(params.get("wait", 0), f"{path}.params.wait", errors)
+    elif axis_type == "Camera":
+        camera = params.get("camera")
+        if not isinstance(camera, str) or not camera.strip():
+            errors.append(f"{path}.params.camera must be a non-empty camera name")
+        if "exposure_ms" in params:
+            _positive_number(params["exposure_ms"], f"{path}.params.exposure_ms", errors)
+        axis_id = params.get("axis_id")
+        if axis_id is not None and (
+            not isinstance(axis_id, str) or not axis_id.strip()
+        ):
+            errors.append(f"{path}.params.axis_id must be a non-empty string")
+        axis_number = params.get("axis_number")
+        if axis_number is not None:
+            _integer(axis_number, f"{path}.params.axis_number", errors)
+            if isinstance(axis_number, int) and not isinstance(axis_number, bool) and axis_number < 1:
+                errors.append(f"{path}.params.axis_number must be at least one")
         _nonnegative_number(params.get("wait", 0), f"{path}.params.wait", errors)
     elif axis_type == "Detector":
         detector = params.get("detector")

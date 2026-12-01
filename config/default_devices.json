@@ -3,16 +3,16 @@
   "stage": {
     "type": "simulated",
     "scaling": {
-      "x_scale": 100,
-      "x_offset": 100,
-      "y_scale": 100,
+      "x_scale": 100.0,
+      "x_offset": 100.0,
+      "y_scale": 100.0,
       "y_offset": -100.0
     },
     "range": {
-      "x_min": 100,
-      "x_max": 10100,
-      "y_min": -100,
-      "y_max": 19900
+      "x_min": 100.0,
+      "x_max": 10100.0,
+      "y_min": -100.0,
+      "y_max": 19900.0
     },
     "motors": {
       "x": {
@@ -42,9 +42,20 @@
       "z_max": null
     }
   },
-  "camera": {
-    "type": "simulated"
-  },
+  "camera": [
+    {
+      "type": "WebcamCamera",
+      "display_name": "USB Live camera",
+      "device_id": "0x21000000c45636a",
+      "camera_name": "USB Live camera"
+    },
+    {
+      "type": "WebcamCamera",
+      "display_name": "FaceTime HD Camera",
+      "device_id": "EAB7A68F-EC2B-4487-AADF-D8A91C1CB782",
+      "camera_name": "FaceTime HD Camera"
+    }
+  ],
   "light": {
     "type": "simulated",
     "scaling": {
@@ -70,5 +81,9 @@
       "scale": 1.0,
       "offset": 11.0
     }
-  ]
+  ],
+  "excitation": {
+    "type": "simulated",
+    "name": "excitation"
+  }
 }

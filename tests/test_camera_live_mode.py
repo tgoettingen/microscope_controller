@@ -182,10 +182,19 @@ class CameraLiveModeTests(unittest.TestCase):
         tab = CameraControlTab()
         selected = []
         tab.camera_index_changed.connect(selected.append)
+        tab.set_available_cameras([
+            ("Camera A", 0),
+            ("Camera B", 1),
+            ("Camera C", 2),
+        ])
 
         tab.camera_combo.setCurrentIndex(tab.camera_combo.findData(2))
 
         self.assertEqual(selected, [2])
+        self.assertEqual(
+            [tab.camera_combo.itemText(index) for index in range(tab.camera_combo.count())],
+            ["Camera A", "Camera B", "Camera C"],
+        )
         tab.close()
 
     def test_changing_camera_while_live_releases_old_device_and_restarts(self):
@@ -210,6 +219,40 @@ class CameraLiveModeTests(unittest.TestCase):
         self.assertIs(state._webcam, new_camera)
         self.assertTrue(state._webcam_live)
         self.assertEqual(restarted, [True])
+
+    def test_preview_uses_the_selected_camera_from_the_hardware_profile(self):
+        class ProfileCamera:
+            def __init__(self, name):
+                self.name = name
+                self.connected = False
+
+            def connect(self):
+                self.connected = True
+
+        first = ProfileCamera("Left")
+        second = ProfileCamera("Right")
+        tab = CameraControlTab()
+        state = SimpleNamespace(
+            cameras=[first, second],
+            camctl_tab=tab,
+            _webcam_index=0,
+            _webcam_live=False,
+            _webcam=None,
+            _stop_webcam_timer=lambda: None,
+        )
+
+        MainWindow._update_camera_control_choices(state)
+
+        self.assertEqual(
+            [tab.camera_combo.itemText(index) for index in range(tab.camera_combo.count())],
+            ["Left", "Right"],
+        )
+        tab.camera_combo.setCurrentIndex(1)
+        MainWindow._on_camera_index_changed(state, 1)
+
+        self.assertIs(MainWindow._ensure_webcam(state), second)
+        self.assertTrue(second.connected)
+        tab.close()
 
     def test_live_frame_updates_preserve_zoom_and_rgb_dimensions(self):
         tab = LiveTab()

@@ -92,9 +92,45 @@ class HardwareConfigDialogTests(unittest.TestCase):
         self.assertEqual(config["type"], "WebcamCamera")
         self.assertEqual(config["device_id"], "usb#vid_1234&pid_5678#device-two")
         self.assertEqual(config["camera_name"], "USB Webcam")
+        self.assertEqual(config["display_name"], "USB Webcam")
         self.assertEqual(combo.currentData(CAMERA_INDEX_ROLE), 1)
         self.assertEqual(combo.currentData(CAMERA_DEVICE_ID_ROLE), "usb#vid_1234&pid_5678#device-two")
         self.assertIn("USB Webcam: WebcamCamera", dialog.hardware_summary.text())
+        dialog.close()
+
+    def test_adds_and_removes_cameras_as_a_profile_list(self):
+        first = CameraInfo(0, "Webcam A", "device-a", "Webcam A — ID device-a")
+        second = CameraInfo(1, "Webcam B", "device-b", "Webcam B — ID device-b")
+        with patch(
+            "gui.dialogs.hardware_config_dialog.enumerate_cameras",
+            return_value=(first, second),
+        ):
+            dialog = HardwareConfigDialog(
+                {"camera": {"type": "simulated"}},
+                "profile.json",
+            )
+            dialog.add_camera_button.click()
+        second_row = dialog._camera_rows[1]
+        self.assertTrue(dialog._camera_rows[0]["_remove_button"].isEnabled())
+        selected_camera = second_row["type"].findData(
+            "device-a", CAMERA_DEVICE_ID_ROLE
+        )
+        self.assertGreaterEqual(selected_camera, 0)
+        second_row["type"].setCurrentIndex(selected_camera)
+        second_row["display_name"].setText("Side camera")
+        second_config = dialog.device_config()["camera"]
+
+        self.assertIsInstance(second_config, list)
+        self.assertEqual(len(second_config), 2)
+        self.assertEqual(second_config[0]["display_name"], "Camera 1")
+        self.assertEqual(second_config[1]["device_id"], "device-a")
+        self.assertEqual(second_config[1]["display_name"], "Side camera")
+
+        second_row["_remove_button"].click()
+        self.assertEqual(
+            dialog.device_config()["camera"],
+            {"type": "simulated", "display_name": "Camera 1"},
+        )
         dialog.close()
 
     def test_refresh_camera_list_preserves_selected_device_id(self):

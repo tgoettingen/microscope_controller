@@ -82,6 +82,7 @@ class DeviceRegistryTests(unittest.TestCase):
                 "type": "registry_test_camera",
                 "endpoint": "usb:1",
                 "pixel_format": "Mono8",
+                "display_name": "Camera 1",
             },
         )
         dialog.close()
@@ -156,7 +157,7 @@ class DeviceRegistryTests(unittest.TestCase):
             },
             "profile.json",
         )
-        self.assertIn("Camera: Registry test camera (in profile)", dialog.hardware_summary.text())
+        self.assertIn("Camera 1: Registry test camera (in profile)", dialog.hardware_summary.text())
         self.assertIn("Detector sensor: ComPort (in profile)", dialog.hardware_summary.text())
         for role in ("stage", "focus", "camera", "light", "filter_wheel"):
             self.assertTrue(dialog.fields[role]["_probe_button"].isVisible() or not dialog.isVisible())
