@@ -656,6 +656,86 @@ class MainWindow(QtWidgets.QMainWindow):
       ]
 
    @staticmethod
+   def _is_simulated_hardware(device) -> bool:
+      candidate = device
+      seen = set()
+      while candidate is not None and id(candidate) not in seen:
+         seen.add(id(candidate))
+         if type(candidate).__name__.lower().startswith(("simulated", "mock")):
+            return True
+         if any(
+            getattr(candidate, flag, False) is True
+            for flag in ("is_simulated", "simulate", "_simulate")
+         ):
+            return True
+         candidate = next(
+            (
+               getattr(candidate, attribute, None)
+               for attribute in ("_stage", "_focus", "_light", "_source")
+               if getattr(candidate, attribute, None) is not None
+            ),
+            None,
+         )
+      return False
+
+   @staticmethod
+   def _reported_hardware_version(device, include_generic_version=True):
+      candidate = device
+      seen = set()
+      while candidate is not None and id(candidate) not in seen:
+         seen.add(id(candidate))
+         attributes = ("firmware_version", "firmware")
+         if include_generic_version:
+            attributes += ("version",)
+         for attribute in attributes:
+            version = getattr(candidate, attribute, None)
+            if version is not None and not callable(version):
+               return version
+         candidate = next(
+            (
+               getattr(candidate, attribute, None)
+               for attribute in ("_stage", "_focus", "_light", "_source")
+               if getattr(candidate, attribute, None) is not None
+            ),
+            None,
+         )
+      return None
+
+   def _configured_hardware_groups(self):
+      return (
+         ("camera", "Cameras", getattr(self, "cameras", None) or getattr(self, "cam", None)),
+         ("stage", "Stage", getattr(self, "stage", None)),
+         ("focus", "Focus", getattr(self, "focus", None)),
+         ("light", "Light", getattr(self, "light", None)),
+         ("filter_wheel", "Filter wheel", getattr(self, "fw", None)),
+         ("detector", "Detectors", getattr(self, "det", None)),
+         ("excitation", "Excitation", getattr(self, "excitation", None)),
+      )
+
+   def _firmware_versions_for_hardware(self) -> dict[str, object]:
+      versions = {}
+      for role, _group_name, devices in self._configured_hardware_groups():
+         if not isinstance(devices, (list, tuple)):
+            devices = [devices]
+         for device in devices:
+            if device is None:
+               continue
+            name = str(
+               getattr(device, "name", None)
+               or getattr(device, "port", None)
+               or type(device).__name__
+            )
+            if self._is_simulated_hardware(device):
+               version = "simulated"
+            else:
+               version = self._reported_hardware_version(
+                  device,
+                  include_generic_version=False,
+               )
+            versions[f"{role}:{name}"] = version if version is not None else "unknown"
+      return versions
+
+   @staticmethod
    def _detector_ids_from_config(config: dict) -> list[str]:
       detector_cfg = config.get("detector", [])
       entries = detector_cfg if isinstance(detector_cfg, list) else [detector_cfg]
@@ -3926,11 +4006,54 @@ class MainWindow(QtWidgets.QMainWindow):
       except Exception as exc:
          QtWidgets.QMessageBox.warning(self, "Layout", f"Could not save layout.\n\nError: {exc}")
 
+   def _about_hardware_version(self, device) -> str:
+      name = getattr(device, "name", None) or getattr(device, "port", None)
+      device_type = type(device).__name__
+      label = str(name or device_type)
+      if label != device_type:
+         label = f"{label} ({device_type})"
+
+      if self._is_simulated_hardware(device):
+         return f"{label}: firmware simulated"
+
+      version = self._reported_hardware_version(device)
+      if version is not None:
+         if isinstance(version, dict):
+            version = version.get("firmware") or json.dumps(
+               version, sort_keys=True, default=str
+            )
+         version_label = (
+            "firmware"
+            if (
+               getattr(device, "firmware_version", None) is not None
+               or getattr(device, "firmware", None) is not None
+            )
+            else "version"
+         )
+         return f"{label}: {version_label} {version}"
+      return f"{label}: firmware not reported"
+
+   def _about_hardware_summary(self) -> str:
+      lines = []
+      for _role, group_name, devices in self._configured_hardware_groups():
+         if not isinstance(devices, (list, tuple)):
+            devices = [devices]
+         configured = [device for device in devices if device is not None]
+         descriptions = (
+            [self._about_hardware_version(device) for device in configured]
+            if configured
+            else ["not configured"]
+         )
+         lines.append(f"{group_name}: {'; '.join(descriptions)}")
+      return "\n".join(lines)
+
    def _show_about(self):
       QtWidgets.QMessageBox.information(
-            self,
-            "About",
-            "Microscope Controller\nPyQt6 + pyqtgraph, multi‑axis + detector visualization.",
+         self,
+         "About",
+         f"{APP_NAME} {APP_VERSION}\n"
+         "PyQt6 + pyqtgraph, multi-axis + detector visualization.\n\n"
+         f"Hardware versions:\n{self._about_hardware_summary()}",
       )
 
    def _add_new_docks_to_view_menu(self):
@@ -4493,6 +4616,7 @@ class MainWindow(QtWidgets.QMainWindow):
                measurement_id=self._measurement_id,
                layout_json=layout_json,
                software_version=APP_VERSION,
+               firmware_versions=self._firmware_versions_for_hardware(),
                experiment_type="strip_chart",
             )
             try:
@@ -4509,6 +4633,7 @@ class MainWindow(QtWidgets.QMainWindow):
                      measurement_id=self._measurement_id,
                      layout_json=layout_json,
                      software_version=APP_VERSION,
+                     firmware_versions=self._firmware_versions_for_hardware(),
                      experiment_type="strip_chart",
                   )
             try:
@@ -4709,6 +4834,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   measurement_id=self._measurement_id,
                   layout_json=self.live_tab.get_display_layout_json(),
                   software_version=APP_VERSION,
+                  firmware_versions=self._firmware_versions_for_hardware(),
                   experiment_type="strip_chart",
                )
          else:
@@ -5501,6 +5627,7 @@ class MainWindow(QtWidgets.QMainWindow):
                   measurement_id=self._measurement_id,
                   layout_json=self.live_tab.get_display_layout_json(),
                   software_version=APP_VERSION,
+                  firmware_versions=self._firmware_versions_for_hardware(),
                   experiment_type="multiaxis",
                )
                if self._multi_sequence_active:
@@ -5559,6 +5686,7 @@ class MainWindow(QtWidgets.QMainWindow):
                      measurement_id=self._measurement_id,
                      layout_json=self.live_tab.get_display_layout_json(),
                      software_version=APP_VERSION,
+                     firmware_versions=self._firmware_versions_for_hardware(),
                      experiment_type="multiaxis",
                   )
 
@@ -6542,7 +6670,13 @@ class MainWindow(QtWidgets.QMainWindow):
             resume_output_id = getattr(self, "_multi_resume_output_id", None)
             if resume_output_id is not None:
                base_name += f"__resume_{resume_output_id}"
-            self.image_saver = ImageH5Saver(out_dir, base_name=base_name, flush_every=1)
+            self.image_saver = ImageH5Saver(
+               out_dir,
+               base_name=base_name,
+               flush_every=1,
+               software_version=APP_VERSION,
+               firmware_versions=self._firmware_versions_for_hardware(),
+            )
             self._image_saver_out_dir = out_dir
             if checkpointed_multi:
                checkpoint.add_output_segment(self.image_saver.h5_path)
@@ -6584,7 +6718,13 @@ class MainWindow(QtWidgets.QMainWindow):
                   ts = time.strftime("%Y%m%d_%H%M%S")
                   base_name = f"{ts}__camera__{exp}"
                   base_name += f"__rollover_{uuid.uuid4().hex[:8]}"
-                  self.image_saver = ImageH5Saver(out_dir, base_name=base_name, flush_every=1)
+                  self.image_saver = ImageH5Saver(
+                     out_dir,
+                     base_name=base_name,
+                     flush_every=1,
+                     software_version=APP_VERSION,
+                     firmware_versions=self._firmware_versions_for_hardware(),
+                  )
                   self._image_saver_out_dir = out_dir
                   if checkpointed_multi:
                      checkpoint.add_output_segment(self.image_saver.h5_path)

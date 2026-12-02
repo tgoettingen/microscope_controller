@@ -9,9 +9,44 @@ from utils.multichannel_saver import MultiChannelSaver
 from utils.multichannel_h5 import load_phased
 from utils.image_h5_saver import ImageH5Saver
 from utils.stream_saver import StreamSaver
+from version import APP_VERSION
 
 
 class MultiChannelSaverTests(unittest.TestCase):
+    def test_savers_record_software_and_firmware_versions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            firmware_versions = {
+                "detector_a": {"firmware": "2026.1"},
+                "stage:simulated": "simulated",
+            }
+            savers = [
+                MultiChannelSaver(
+                    temp_dir,
+                    firmware_versions=firmware_versions,
+                ),
+                StreamSaver(
+                    temp_dir,
+                    "detector_a",
+                    firmware_versions=firmware_versions,
+                ),
+                ImageH5Saver(
+                    temp_dir,
+                    firmware_versions=firmware_versions,
+                ),
+            ]
+            paths = [saver.h5_path for saver in savers]
+            for saver in savers:
+                saver.close()
+
+            for path in paths:
+                with h5py.File(path, "r") as h5_file:
+                    self.assertEqual(h5_file.attrs["software_version"], APP_VERSION)
+                    self.assertEqual(
+                        h5_file.attrs["firmware_versions"],
+                        '{"detector_a": {"firmware": "2026.1"}, '
+                        '"stage:simulated": "simulated"}',
+                    )
+
     def test_appends_sequence_phases_to_one_file(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             base_path = Path(temp_dir) / "20261024_184900__multichannel_my_experiment"

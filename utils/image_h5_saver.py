@@ -8,6 +8,7 @@ import numpy as np
 import h5py
 
 from utils.unique_hdf5 import create_unique_hdf5
+from version import APP_VERSION
 
 
 class ImageH5Saver:
@@ -17,6 +18,7 @@ class ImageH5Saver:
       - /images      : (N, ...) resizable dataset containing the raw frames
       - /timestamps  : (N,) float64 unix timestamps
       - /meta_json   : (N,) utf-8 JSON strings (metadata per frame)
+      - root attributes: software_version, firmware_versions
 
     The first appended frame defines the image shape and dtype.
     """
@@ -27,6 +29,8 @@ class ImageH5Saver:
         base_name: str = "camera_frames",
         base_path: str | Path | None = None,
         flush_every: int = 1,
+        software_version: str | None = None,
+        firmware_versions: dict[str, object] | None = None,
     ):
         self._lock = threading.Lock()
         self._closed = False
@@ -47,6 +51,10 @@ class ImageH5Saver:
         self.flush_every = int(flush_every) if int(flush_every) > 0 else 1
 
         self.h5_path, self._h5_file, _ = create_unique_hdf5(bp)
+        self._h5_file.attrs["software_version"] = str(software_version or APP_VERSION)
+        self._h5_file.attrs["firmware_versions"] = json.dumps(
+            firmware_versions or {}, default=str
+        )
         self.base_name = self.h5_path.stem
         self._ds_images = None
         self._img_shape: tuple[int, ...] | None = None

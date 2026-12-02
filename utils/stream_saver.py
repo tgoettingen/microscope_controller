@@ -7,6 +7,7 @@ import h5py
 import json
 
 from utils.unique_hdf5 import create_unique_hdf5
+from version import APP_VERSION
 
 
 class StreamSaver:
@@ -17,6 +18,7 @@ class StreamSaver:
     after each write).
 
     Columns: [timestamp, value, x, y, z, temperature]
+    File attributes include software_version and firmware_versions.
 
     Usage:
         saver = StreamSaver(output_dir, detector_id, mode='stream', flush_every=256)
@@ -35,6 +37,7 @@ class StreamSaver:
         layout_json: str | None = None,
         software_version: str | None = None,
         experiment_type: str | None = None,
+        firmware_versions: dict[str, object] | None = None,
     ):
         """Create a StreamSaver.
 
@@ -66,12 +69,14 @@ class StreamSaver:
         )
         self.base_name = self.h5_path.stem
         self.ascii_path = self.h5_path.with_suffix(".txt")
+        self._h5_file.attrs["software_version"] = str(software_version or APP_VERSION)
+        self._h5_file.attrs["firmware_versions"] = json.dumps(
+            firmware_versions or {}, default=str
+        )
         if measurement_id is not None:
             self._h5_file.attrs["measurement_id"] = str(measurement_id)
         if layout_json is not None:
             self._h5_file.attrs["display_layout"] = str(layout_json)
-        if software_version is not None:
-            self._h5_file.attrs["software_version"] = str(software_version)
         if experiment_type is not None:
             self._h5_file.attrs["experiment_type"] = str(experiment_type)
         self._h5_ds = self._h5_file.create_dataset(

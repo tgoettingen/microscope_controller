@@ -3,6 +3,7 @@
 File layout follows utils/multichannel_h5.py:
     /
       attrs: format="multichannel_stream", version="1"
+           software_version, firmware_versions
       detectors/
         <detector_id>/
                     data  (N, 6) float64  [timestamp, value, x, y, z, temperature]
@@ -23,6 +24,7 @@ import h5py
 
 from utils.multichannel_h5 import FORMAT_ATTR, COLUMNS
 from utils.unique_hdf5 import create_unique_hdf5
+from version import APP_VERSION
 
 
 class MultiChannelSaver:
@@ -46,6 +48,7 @@ class MultiChannelSaver:
         layout_json: str | None = None,
         software_version: str | None = None,
         experiment_type: str | None = None,
+        firmware_versions: dict[str, object] | None = None,
     ):
         if base_path is not None:
             bp = Path(base_path)
@@ -62,12 +65,14 @@ class MultiChannelSaver:
         self.h5_path, self._h5_file, _ = create_unique_hdf5(bp)
         self._h5_file.attrs["format"] = FORMAT_ATTR
         self._h5_file.attrs["version"] = "1"
+        self._h5_file.attrs["software_version"] = str(software_version or APP_VERSION)
+        self._h5_file.attrs["firmware_versions"] = json.dumps(
+            firmware_versions or {}, default=str
+        )
         if measurement_id is not None:
             self._h5_file.attrs["measurement_id"] = str(measurement_id)
         if layout_json is not None:
             self._h5_file.attrs["display_layout"] = str(layout_json)
-        if software_version is not None:
-            self._h5_file.attrs["software_version"] = str(software_version)
         if experiment_type is not None:
             self._h5_file.attrs["experiment_type"] = str(experiment_type)
         self._dets_grp = self._h5_file.require_group("detectors")
