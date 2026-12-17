@@ -1,11 +1,13 @@
 from pathlib import Path
 
 from PyQt6 import QtWidgets, QtCore, QtGui
+from devices.voltage_meter_comport import SUPPORTED_SAMPLE_RATES_SPS
 
 
 class ExperimentTab(QtWidgets.QWidget):
     start_requested = QtCore.pyqtSignal(dict)
     stop_requested = QtCore.pyqtSignal()
+    sample_rate_requested = QtCore.pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -36,12 +38,13 @@ class ExperimentTab(QtWidgets.QWidget):
         c_locale = QtCore.QLocale(QtCore.QLocale.Language.C)
         c_locale.setNumberOptions(QtCore.QLocale.NumberOption.RejectGroupSeparator)
         self.interval_spin.setLocale(c_locale)
-        self.interval_spin.setRange(1.0 / 900.0, 3600.0)
         self.interval_spin.setDecimals(8)
-        self.interval_spin.setSingleStep(1.0 / 900.0)
+        self.interval_spin.setRange(0.001, 3600.0)
+        self.interval_spin.setSingleStep(0.001)
+        self.interval_spin.setKeyboardTracking(False)
         self.interval_spin.setToolTip(
             "Time between strip-chart polling updates, in seconds. "
-            "The minimum supports 900 updates per second."
+            "Streaming meters use their hardware sample rate instead."
         )
         self.interval_spin.setValue(0.05)
 
@@ -69,8 +72,9 @@ class ExperimentTab(QtWidgets.QWidget):
         self.browse_btn.setFixedWidth(28)
 
         # Constrain spinbox widths for compactness; hide stepper arrows
+        self.interval_spin.setFixedWidth(100)
+        self.window_time_spin.setFixedWidth(80)
         for spin in (self.interval_spin, self.window_time_spin):
-            spin.setFixedWidth(80)
             spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
 
         # Strip-chart timing controls – both spinboxes in one compact row
@@ -85,6 +89,38 @@ class ExperimentTab(QtWidgets.QWidget):
         timing_layout.addWidget(self.window_time_spin, 0)
         timing_layout.addStretch(1)
         form.addRow("Timing:", timing_row)
+
+        self.sample_rate_combo = QtWidgets.QComboBox()
+        for rate in SUPPORTED_SAMPLE_RATES_SPS:
+            self.sample_rate_combo.addItem(f"{rate} SPS", rate)
+        self.sample_rate_combo.setCurrentIndex(
+            self.sample_rate_combo.findData(1000)
+        )
+        self.sample_rate_combo.setToolTip(
+            "Hardware sample rate for supported ComPort voltage meters."
+        )
+        self.sample_rate_apply_btn = QtWidgets.QPushButton("Apply & restart")
+        self.sample_rate_apply_btn.setToolTip(
+            "Saves the selected rate to the meter and restarts it. "
+            "The meter is unavailable briefly while restarting."
+        )
+        self.sample_rate_status_label = QtWidgets.QLabel(
+            "Changes are applied only when you click the button."
+        )
+        self.sample_rate_status_label.setWordWrap(True)
+        sample_rate_row = QtWidgets.QWidget()
+        sample_rate_layout = QtWidgets.QVBoxLayout(sample_rate_row)
+        sample_rate_layout.setContentsMargins(0, 0, 0, 0)
+        sample_rate_layout.setSpacing(3)
+        sample_rate_controls = QtWidgets.QHBoxLayout()
+        sample_rate_controls.setContentsMargins(0, 0, 0, 0)
+        sample_rate_controls.setSpacing(4)
+        sample_rate_controls.addWidget(self.sample_rate_combo)
+        sample_rate_controls.addWidget(self.sample_rate_apply_btn)
+        sample_rate_controls.addStretch(1)
+        sample_rate_layout.addLayout(sample_rate_controls)
+        sample_rate_layout.addWidget(self.sample_rate_status_label)
+        form.addRow("Meter rate:", sample_rate_row)
 
         out_row = QtWidgets.QWidget()
         out_row_layout = QtWidgets.QHBoxLayout(out_row)
@@ -114,6 +150,11 @@ class ExperimentTab(QtWidgets.QWidget):
         self.browse_btn.clicked.connect(self._choose_output_dir)
         self.start_btn.clicked.connect(self._emit_start)
         self.stop_btn.clicked.connect(self.stop_requested.emit)
+        self.sample_rate_apply_btn.clicked.connect(
+            lambda: self.sample_rate_requested.emit(
+                int(self.sample_rate_combo.currentData())
+            )
+        )
 
     def _choose_output_dir(self):
         current = self.output_dir_edit.text().strip() or str(self._default_output_dir())

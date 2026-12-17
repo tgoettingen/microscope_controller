@@ -16,6 +16,21 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 logger = logging.getLogger(__name__)
 
+SAMPLE_RATE_CODE_TO_SPS = {
+    0: 20,
+    1: 45,
+    2: 90,
+    3: 175,
+    4: 330,
+    5: 600,
+    6: 1000,
+}
+SAMPLE_RATE_SPS_TO_CODE = {
+    samples_per_second: code
+    for code, samples_per_second in SAMPLE_RATE_CODE_TO_SPS.items()
+}
+SUPPORTED_SAMPLE_RATES_SPS = tuple(SAMPLE_RATE_SPS_TO_CODE)
+
 
 class ComPort(QObject):
     """Framed serial detector for the microscope voltage meter."""
@@ -31,6 +46,10 @@ class ComPort(QObject):
     DEFAULT_FRAME_TRAILER = b"\x01\x0a"
     COMMAND_HEADER = b"\xaa\x55"
     FIRMWARE_VERSION_COMMAND = 0x08
+    SAMPLE_RATE_READ_COMMAND = 0x04
+    SAMPLE_RATE_SET_COMMAND = 0x05
+    SOFTWARE_RESET_COMMAND = 0x01
+    RESET_DELAY_S = 2.5
 
     def __init__(
         self,
@@ -161,7 +180,9 @@ class ComPort(QObject):
             "timestamp": time.time(),
         }
 
-    def connect(self, port: str | None = None) -> str:
+    def connect(
+        self, port: str | None = None, *, query_firmware: bool = True
+    ) -> str:
         if self.connected and self.ser is not None:
             return str(self.port)
         if self._thread is not None and self._thread.is_alive():
@@ -196,10 +217,11 @@ class ComPort(QObject):
             raise
         self.connected = True
         self.last_error = None
-        try:
-            self.read_firmware_version()
-        except Exception as exc:
-            self._report_error(f"Failed to read ComPort firmware version: {exc}")
+        if query_firmware:
+            try:
+                self.read_firmware_version()
+            except Exception as exc:
+                self._report_error(f"Failed to read ComPort firmware version: {exc}")
         return str(self.port)
 
     def disconnect(self) -> None:
@@ -363,6 +385,100 @@ class ComPort(QObject):
         return dict(self.firmware_version)
 
     get_firmware_version = read_firmware_version
+
+    def read_sample_rate(self) -> dict[str, int]:
+        response = self.send_command(self.SAMPLE_RATE_READ_COMMAND)
+        if response.get("command") != self.SAMPLE_RATE_READ_COMMAND:
+            raise RuntimeError("Unexpected response to ComPort sample-rate query")
+        if not response.get("success"):
+            status = int(response.get("status", -1))
+            raise RuntimeError(
+                f"ComPort sample-rate query failed with status 0x{status:02X}"
+            )
+        data = bytes(response.get("data", b""))
+        if len(data) != 2:
+            raise RuntimeError(
+                f"Invalid ComPort sample-rate response: expected 2 bytes, got {len(data)}"
+            )
+        try:
+            return {
+                "current_sps": SAMPLE_RATE_CODE_TO_SPS[data[0]],
+                "next_start_sps": SAMPLE_RATE_CODE_TO_SPS[data[1]],
+            }
+        except KeyError as exc:
+            raise RuntimeError(
+                f"Unknown ComPort sample-rate code 0x{int(exc.args[0]):02X}"
+            ) from exc
+
+    def set_sample_rate(self, samples_per_second: int) -> dict[str, int]:
+        if samples_per_second not in SAMPLE_RATE_SPS_TO_CODE:
+            supported = ", ".join(str(rate) for rate in SUPPORTED_SAMPLE_RATES_SPS)
+            raise ValueError(
+                f"Unsupported ComPort sample rate {samples_per_second!r}; "
+                f"choose one of {supported} SPS"
+            )
+        code = SAMPLE_RATE_SPS_TO_CODE[samples_per_second]
+        response = self.send_command(
+            self.SAMPLE_RATE_SET_COMMAND, bytes((code,))
+        )
+        if response.get("command") != self.SAMPLE_RATE_SET_COMMAND:
+            raise RuntimeError("Unexpected response to ComPort sample-rate setting")
+        if not response.get("success"):
+            status = int(response.get("status", -1))
+            raise RuntimeError(
+                f"ComPort sample-rate setting failed with status 0x{status:02X}"
+            )
+        pending = self.read_sample_rate()
+        if pending["next_start_sps"] != samples_per_second:
+            raise RuntimeError(
+                "ComPort did not save the requested next-start sample rate"
+            )
+        return pending
+
+    def apply_sample_rate(self, samples_per_second: int) -> dict[str, int]:
+        """Persist a sample rate, reboot if needed, and verify it is active."""
+        if samples_per_second not in SAMPLE_RATE_SPS_TO_CODE:
+            supported = ", ".join(str(rate) for rate in SUPPORTED_SAMPLE_RATES_SPS)
+            raise ValueError(
+                f"Unsupported ComPort sample rate {samples_per_second!r}; "
+                f"choose one of {supported} SPS"
+            )
+        if self.running:
+            raise RuntimeError("Stop ComPort streaming before changing its sample rate")
+        was_connected = self.connected and self.ser is not None
+        if not was_connected:
+            self.connect(query_firmware=False)
+        try:
+            rate = self.read_sample_rate()
+            if rate["next_start_sps"] != samples_per_second:
+                rate = self.set_sample_rate(samples_per_second)
+
+            if rate["current_sps"] != samples_per_second:
+                response = self.send_command(self.SOFTWARE_RESET_COMMAND)
+                if response.get("command") != self.SOFTWARE_RESET_COMMAND:
+                    raise RuntimeError("Unexpected response to ComPort software reset")
+                if not response.get("success"):
+                    status = int(response.get("status", -1))
+                    raise RuntimeError(
+                        f"ComPort software reset failed with status 0x{status:02X}"
+                    )
+                self.disconnect()
+                time.sleep(self.RESET_DELAY_S)
+                self.connect(query_firmware=False)
+
+            verified = self.read_sample_rate()
+            if (
+                verified["current_sps"] != samples_per_second
+                or verified["next_start_sps"] != samples_per_second
+            ):
+                raise RuntimeError(
+                    "ComPort sample-rate verification failed after reset"
+                )
+            self.reader_hz = float(samples_per_second)
+            return verified
+        finally:
+            if not was_connected:
+                self.disconnect()
 
     def set_mode(self, mode: int | str | None) -> None:
         if mode is not None:
@@ -549,7 +665,10 @@ class ComPort(QObject):
                 logger.exception("ComPort callback failed")
         try:
             channel = int(result.get("channel", 0))
-            if self.product_id == 2 and channel in (1, 2):
+            if (
+                self.product_id == 2
+                or (self.product_id is None and self._configured_channel_count == 2)
+            ) and channel in (1, 2):
                 detector_id = f"{self.name} CH{channel}"
             else:
                 detector_id = self.name

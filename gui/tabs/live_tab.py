@@ -1,3 +1,4 @@
+import math
 import time
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,8 @@ from .detector_control_panel import DetectorControlPanel
 
 multichannel_h5 = None
 measurement_loader = None
+
+MAX_STRIP_BUFFER_SAMPLES = 100_000
 
 
 def _load_multichannel_h5():
@@ -369,7 +372,7 @@ class LiveTab(QtWidgets.QWidget):
         ctl_layout.addWidget(QtWidgets.QLabel("Window size:"))
         self.window_spin = QtWidgets.QSpinBox()
         self.window_spin.setMinimum(10)
-        self.window_spin.setMaximum(10000)
+        self.window_spin.setMaximum(MAX_STRIP_BUFFER_SAMPLES)
         self.window_spin.setValue(self._window_size)
         self.window_spin.valueChanged.connect(self.set_window_size)
         ctl_layout.addWidget(self.window_spin)
@@ -4222,7 +4225,9 @@ class LiveTab(QtWidgets.QWidget):
         except Exception:
             pass
     def set_window_size(self, n: int):
-        self._window_size = int(n)
+        self._window_size = max(
+            10, min(MAX_STRIP_BUFFER_SAMPLES, int(n))
+        )
         # resize existing buffers
         for k in list(self._detector_buffers.keys()):
             old_vals = list(self._detector_buffers[k])
@@ -4240,12 +4245,29 @@ class LiveTab(QtWidgets.QWidget):
             self._resistance_buffers[k] = deque(old_vals[-self._window_size :], maxlen=self._window_size)
             self._resistance_times[k] = deque(old_times[-self._window_size :], maxlen=self._window_size)
 
-    def set_strip_window_seconds(self, seconds: float) -> None:
-        """Set the visible strip-chart x-axis span in seconds."""
+    def set_strip_window_seconds(
+        self, seconds: float, sample_rate_hz: float | None = None
+    ) -> None:
+        """Set the strip-chart span and, when provided, its sample buffer size."""
         try:
-            self._strip_window_seconds = max(0.001, float(seconds))
+            requested_seconds = float(seconds)
         except (TypeError, ValueError):
-            self._strip_window_seconds = 30.0
+            requested_seconds = 30.0
+        if not math.isfinite(requested_seconds):
+            requested_seconds = 30.0
+        self._strip_window_seconds = max(0.001, requested_seconds)
+        if sample_rate_hz is not None:
+            rate = float(sample_rate_hz)
+            if not math.isfinite(rate) or rate <= 0:
+                raise ValueError("sample_rate_hz must be a positive finite value")
+            self.set_window_size(
+                math.ceil(self._strip_window_seconds * rate)
+            )
+            previous_block_state = self.window_spin.blockSignals(True)
+            try:
+                self.window_spin.setValue(self._window_size)
+            finally:
+                self.window_spin.blockSignals(previous_block_state)
         self._follow_strip_chart_window()
 
     # -----------------------------

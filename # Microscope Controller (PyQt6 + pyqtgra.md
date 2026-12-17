@@ -32,6 +32,13 @@ vendor/product ID, device/instance ID, and maximum resolution when available.
 This helps distinguish identical cameras. The selected device ID is saved and
 resolved when the profile is connected; use **Refresh cameras** after attaching
 a camera and **Test connection** to verify it.
+
+For supported ComPort voltage meters, use **Meter rate** in the Strip Chart
+panel to select 20, 45, 90, 175, 330, 600, or 1000 SPS. **Apply & restart**
+writes the meter's persistent rate setting, restarts the meter, and verifies
+the active rate. Stop all measurements before applying a change. The selected
+rate also updates the current session's host polling rate; `reader_hz` in the
+hardware profile remains the setting used when that profile is loaded again.
 Focus, light source, and filter wheel currently have simulated drivers only;
 selecting a real device for those components requires adding a hardware driver
 to the application first. Existing profiles can still be loaded with

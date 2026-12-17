@@ -2,6 +2,7 @@ import sys
 import time
 import threading
 import json
+import math
 import os
 import tempfile
 from copy import deepcopy
@@ -186,6 +187,7 @@ class MainWindow(QtWidgets.QMainWindow):
    run_checkpoint_state_changed = QtCore.pyqtSignal(object)
    hardware_config_build_completed = QtCore.pyqtSignal(str, object, object)
    acquisition_savers_loaded = QtCore.pyqtSignal(object)
+   comport_sample_rate_completed = QtCore.pyqtSignal(int, object)
 
    def __init__(self, config_path: str = "config/default_devices.json"):
       super().__init__()
@@ -210,6 +212,9 @@ class MainWindow(QtWidgets.QMainWindow):
       self._selected_detectors_for_display: set[str] | None = None
       self._emergency_stop_latched = False
       self._hardware_build_thread: threading.Thread | None = None
+      self._sample_rate_thread: threading.Thread | None = None
+      self._sample_rate_setting_active = False
+      self._sample_rate_progress_dialog: QtWidgets.QProgressDialog | None = None
       self._saver_load_thread: threading.Thread | None = None
       self._saver_classes_loading = False
       self._saver_load_error: Exception | None = None
@@ -354,6 +359,9 @@ class MainWindow(QtWidgets.QMainWindow):
       self._original_layout_state: object | None = None
       self._original_layout_geometry: object | None = None
       self._build_ui()
+      self.comport_sample_rate_completed.connect(
+         self._on_comport_sample_rate_completed
+      )
       self.acquisition_savers_loaded.connect(self._on_acquisition_savers_loaded)
       self.hardware_config_build_completed.connect(
          self._on_hardware_config_build_completed
@@ -847,11 +855,17 @@ class MainWindow(QtWidgets.QMainWindow):
       strip_running = getattr(self, "orch_thread", None) is not None
       multi_running = getattr(self, "multi_thread", None) is not None
       emergency_stopped = bool(getattr(self, "_emergency_stop_latched", False))
+      sample_rate_setting = bool(
+         getattr(self, "_sample_rate_setting_active", False)
+      )
 
       strip_btn = getattr(getattr(self, "demo_tab", None), "start_btn", None)
       if strip_btn is not None:
          try:
-            if emergency_stopped:
+            if sample_rate_setting:
+               strip_btn.setEnabled(False)
+               strip_btn.setToolTip("Wait for the ComPort sample-rate change to finish.")
+            elif emergency_stopped:
                strip_btn.setEnabled(False)
                strip_btn.setToolTip("Reset the Emergency Stop before starting a run.")
             elif strip_running:
@@ -870,7 +884,10 @@ class MainWindow(QtWidgets.QMainWindow):
       multi_btn = getattr(getattr(self, "multi_tab", None), "start_btn", None)
       if multi_btn is not None:
          try:
-            if emergency_stopped:
+            if sample_rate_setting:
+               multi_btn.setEnabled(False)
+               multi_btn.setToolTip("Wait for the ComPort sample-rate change to finish.")
+            elif emergency_stopped:
                multi_btn.setEnabled(False)
                multi_btn.setToolTip("Reset the Emergency Stop before starting a run.")
             elif multi_running:
@@ -1186,6 +1203,142 @@ class MainWindow(QtWidgets.QMainWindow):
                )
             except Exception:
                pass
+
+   def _request_comport_sample_rate(self, samples_per_second: int) -> None:
+      if self._sample_rate_setting_active:
+         return
+      if any(
+         thread is not None
+         for thread in (
+            self.orch_thread,
+            self.multi_thread,
+            self.multiview_thread,
+         )
+      ):
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Meter Sample Rate",
+            "Stop all active measurements before changing the meter sample rate.",
+         )
+         return
+
+      if not self.devices_built or self.devices_released:
+         if not self._build_devices_now():
+            QtWidgets.QMessageBox.warning(
+               self,
+               "Meter Sample Rate",
+               "Configured hardware is not available. Wait for device initialization "
+               "to finish, then try again.",
+            )
+            return
+
+      detectors = self.det if isinstance(self.det, (list, tuple)) else [self.det]
+      meters = [
+         detector
+         for detector in detectors
+         if detector is not None
+         and callable(getattr(detector, "apply_sample_rate", None))
+      ]
+      if not meters:
+         self.demo_tab.sample_rate_status_label.setText(
+            "No ComPort voltage meter is configured."
+         )
+         self.statusBar().showMessage(
+            "No ComPort voltage meter is configured.", 5000
+         )
+         return
+
+      confirmation = QtWidgets.QMessageBox.question(
+         self,
+         "Change Meter Sample Rate",
+         f"Set the ComPort meter sample rate to {samples_per_second} SPS? "
+         "This writes the meter setting and restarts it.",
+         QtWidgets.QMessageBox.StandardButton.Yes
+         | QtWidgets.QMessageBox.StandardButton.No,
+         QtWidgets.QMessageBox.StandardButton.No,
+      )
+      if confirmation != QtWidgets.QMessageBox.StandardButton.Yes:
+         return
+
+      self._sample_rate_setting_active = True
+      self.demo_tab.sample_rate_apply_btn.setEnabled(False)
+      self.demo_tab.sample_rate_status_label.setText(
+         f"Applying {samples_per_second} SPS and restarting the meter…"
+      )
+      self._refresh_run_button_states()
+      progress = QtWidgets.QProgressDialog(
+         "Applying the meter sample rate and waiting for restart…",
+         "",
+         0,
+         0,
+         self,
+      )
+      progress.setWindowTitle("Meter Sample Rate")
+      progress.setCancelButton(None)
+      progress.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+      progress.setMinimumDuration(0)
+      progress.show()
+      self._sample_rate_progress_dialog = progress
+
+      def apply_rate() -> None:
+         results = []
+         for detector in meters:
+            name = str(
+               getattr(detector, "name", getattr(detector, "port", "ComPort meter"))
+            )
+            try:
+               state = detector.apply_sample_rate(samples_per_second)
+               results.append({"name": name, "state": state, "error": None})
+            except Exception as exc:
+               logger.exception("Could not set sample rate for %s", name)
+               results.append({"name": name, "state": None, "error": str(exc)})
+         self.comport_sample_rate_completed.emit(samples_per_second, results)
+
+      self._sample_rate_thread = threading.Thread(
+         target=apply_rate,
+         name="ComPortSampleRate",
+         daemon=True,
+      )
+      self._sample_rate_thread.start()
+
+   @QtCore.pyqtSlot(int, object)
+   def _on_comport_sample_rate_completed(
+      self, samples_per_second: int, results: object
+   ) -> None:
+      self._sample_rate_setting_active = False
+      self._sample_rate_thread = None
+      if self._sample_rate_progress_dialog is not None:
+         self._sample_rate_progress_dialog.close()
+         self._sample_rate_progress_dialog.deleteLater()
+         self._sample_rate_progress_dialog = None
+      self.demo_tab.sample_rate_apply_btn.setEnabled(True)
+      self._refresh_run_button_states()
+
+      failures = []
+      successes = []
+      for result in results if isinstance(results, list) else []:
+         name = result.get("name", "ComPort meter")
+         if result.get("error"):
+            failures.append(f"{name}: {result['error']}")
+         else:
+            state = result.get("state") or {}
+            successes.append(
+               f"{name}: {state.get('current_sps', samples_per_second)} SPS active"
+            )
+
+      if failures:
+         message = "\n".join(failures)
+         self.demo_tab.sample_rate_status_label.setText(
+            f"Sample-rate change failed: {message}"
+         )
+         self.statusBar().showMessage("Meter sample-rate change failed.", 5000)
+         QtWidgets.QMessageBox.warning(
+            self, "Meter Sample Rate", message
+         )
+      else:
+         message = "\n".join(successes)
+         self.demo_tab.sample_rate_status_label.setText(message)
+         self.statusBar().showMessage(message, 5000)
 
    def _connect_detector_errors(self, detector_obj) -> None:
       """Show detector errors in the status bar when the detector exposes an error signal."""
@@ -2098,6 +2251,9 @@ class MainWindow(QtWidgets.QMainWindow):
       # --- Connect signals ---
       self.demo_tab.start_requested.connect(self._start_experiment)
       self.demo_tab.stop_requested.connect(self._stop_experiment)
+      self.demo_tab.sample_rate_requested.connect(
+         self._request_comport_sample_rate
+      )
 
       self.multi_tab.start_requested.connect(self._start_multiaxis)
       self.multi_tab.stop_requested.connect(self._stop_multiaxis)
@@ -4473,6 +4629,11 @@ class MainWindow(QtWidgets.QMainWindow):
          QtCore.QTimer.singleShot(0, self._start_multiaxis)
 
    def _start_experiment(self, cfg: dict):
+      if self._sample_rate_setting_active:
+            self.statusBar().showMessage(
+               "Wait for the ComPort sample-rate change to finish.", 5000
+            )
+            return
       if self._emergency_stop_latched:
             self.statusBar().showMessage("Reset the Emergency Stop before starting a run.", 5000)
             return
@@ -4682,27 +4843,27 @@ class MainWindow(QtWidgets.QMainWindow):
          except Exception:
             pass
 
-      # Apply moving window length (seconds) to the sample-buffer length.
-      try:
-         interval_s = float(cfg.get("interval_s", 0.05))
-         window_s = float(cfg.get("window_time_s", 30.0))
+      # Size the display buffer for the actual stream rate, not just the
+      # strip-chart polling interval. Streaming meters can emit far faster
+      # than the UI polling cadence.
+      interval_s = float(cfg.get("interval_s", 0.05))
+      window_s = float(cfg.get("window_time_s", 30.0))
+      if not math.isfinite(interval_s) or interval_s <= 0:
+         interval_s = 0.05
+      sample_rates_hz = [1.0 / interval_s]
+      detectors = det if isinstance(det, (list, tuple)) else [det]
+      for detector in detectors:
+         if detector is None or getattr(detector, "sample_received", None) is None:
+            continue
          try:
-            self.live_tab.set_strip_window_seconds(window_s)
-         except Exception:
-            pass
-         if interval_s > 0:
-            n = int(max(10, min(10000, round(window_s / interval_s))))
-            try:
-               self.live_tab.set_window_size(n)
-            except Exception:
-               pass
-            try:
-               if hasattr(self.live_tab, "window_spin"):
-                  self.live_tab.window_spin.setValue(n)
-            except Exception:
-               pass
-      except Exception:
-         pass
+            reader_hz = float(getattr(detector, "reader_hz", 0.0))
+            if math.isfinite(reader_hz) and reader_hz > 0:
+               sample_rates_hz.append(reader_hz)
+         except (TypeError, ValueError):
+            continue
+      self.live_tab.set_strip_window_seconds(
+         window_s, sample_rate_hz=max(sample_rates_hz)
+      )
 
       # Plot is the primary output for strip chart; keep it visible.
       try:
@@ -4924,6 +5085,11 @@ class MainWindow(QtWidgets.QMainWindow):
    # ----------------- multi‑axis experiment -----------------
 
    def _start_multiaxis(self):
+      if self._sample_rate_setting_active:
+         self.statusBar().showMessage(
+            "Wait for the ComPort sample-rate change to finish.", 5000
+         )
+         return
       if self._emergency_stop_latched:
          self.statusBar().showMessage("Reset the Emergency Stop before starting a run.", 5000)
          return
@@ -6062,6 +6228,11 @@ class MainWindow(QtWidgets.QMainWindow):
    # ----------------- multi-view camera scan -----------------
 
    def _start_multiview_scan(self) -> None:
+      if self._sample_rate_setting_active:
+         self.statusBar().showMessage(
+            "Wait for the ComPort sample-rate change to finish.", 5000
+         )
+         return
       if self._emergency_stop_latched:
          self.statusBar().showMessage("Reset the Emergency Stop before starting a scan.", 5000)
          return
@@ -7272,6 +7443,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
    def _activate_hardware_config(self, path: str, devices_released: bool = False) -> None:
       """Release current hardware, select a profile, and open its devices."""
+      if self._sample_rate_setting_active:
+         QtWidgets.QMessageBox.warning(
+            self,
+            "Hardware Configuration",
+            "Wait for the ComPort sample-rate change to finish before changing hardware.",
+         )
+         return
       load_config(path)
 
       # Close/disconnect any currently-open hardware before switching configs.

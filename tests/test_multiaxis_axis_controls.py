@@ -8,7 +8,7 @@ import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6 import QtCore, QtGui, QtWidgets
+from PyQt6 import QtCore, QtGui, QtTest, QtWidgets
 
 from core.multiaxis import AxisConfig
 from gui.dialogs.channel_axis_dialog import ChannelAxisDialog
@@ -39,13 +39,50 @@ class MultiAxisAxisControlTests(unittest.TestCase):
 
         self.assertTrue(config.label().startswith("Sample: X:"))
 
-    def test_strip_chart_interval_allows_900_hz(self):
+    def test_strip_chart_interval_allows_one_millisecond(self):
         tab = ExperimentTab()
-        interval = 1.0 / 900.0
-        tab.interval_spin.setValue(interval)
+        spin = tab.interval_spin
+        spin.setFocus()
+        spin.lineEdit().selectAll()
+        QtTest.QTest.keyClicks(spin.lineEdit(), "0.001")
+        QtTest.QTest.keyClick(spin.lineEdit(), QtCore.Qt.Key.Key_Return)
 
-        self.assertAlmostEqual(tab.interval_spin.value(), interval, places=8)
-        self.assertLess(tab.interval_spin.minimum(), 0.01)
+        self.assertEqual(spin.value(), 0.001)
+        self.assertEqual(spin.minimum(), 0.001)
+        tab.close()
+
+    def test_meter_rate_control_emits_selected_hardware_rate(self):
+        tab = ExperimentTab()
+        requested_rates = []
+        tab.sample_rate_requested.connect(requested_rates.append)
+
+        tab.sample_rate_combo.setCurrentIndex(
+            tab.sample_rate_combo.findData(1000)
+        )
+        tab.sample_rate_apply_btn.click()
+
+        self.assertEqual(
+            [
+                tab.sample_rate_combo.itemData(index)
+                for index in range(tab.sample_rate_combo.count())
+            ],
+            [20, 45, 90, 175, 330, 600, 1000],
+        )
+        self.assertEqual(requested_rates, [1000])
+        tab.close()
+
+    def test_strip_chart_buffer_covers_time_window_at_stream_rate(self):
+        tab = LiveTab()
+        tab.register_detector("streaming-meter")
+
+        tab.set_strip_window_seconds(30.0, sample_rate_hz=1000.0)
+
+        self.assertEqual(tab._window_size, 30_000)
+        self.assertEqual(
+            tab._detector_buffers["streaming-meter"].maxlen,
+            30_000,
+        )
+        self.assertEqual(tab.window_spin.maximum(), 100_000)
         tab.close()
 
     def test_axis_name_prompt_uses_unique_default(self):
